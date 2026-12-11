@@ -1,6 +1,8 @@
-# Wazuh skill for Claude
+# Wazuh Agent Skill
 
-A [Claude skill](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview) for operating a Wazuh SIEM/XDR deployment and writing detection content for it. It supports Wazuh 4.x and 5.x.
+An [Agent Skill](https://agentskills.io) for operating a Wazuh SIEM/XDR deployment and writing detection content for it. It supports Wazuh 4.x and 5.x.
+
+It follows the open Agent Skills format (a `SKILL.md` with instructions, plus references and scripts), so it works with any agent or harness that supports skills, such as Claude Code, Claude, and other coding agents. The scripts are plain Python 3 with no dependencies.
 
 ## What it does
 
@@ -21,7 +23,9 @@ The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
 ## Install
 
-**Claude Code:**
+Copy or symlink the `wazuh/` folder into the skills directory your agent reads. The agent picks the skill up from its `SKILL.md`.
+
+**Example: Claude Code**
 
 ```bash
 git clone https://github.com/xezpeleta/wazuh-skill.git
@@ -29,7 +33,7 @@ mkdir -p ~/.claude/skills
 ln -s "$PWD/wazuh-skill/wazuh" ~/.claude/skills/wazuh
 ```
 
-**claude.ai / Claude Desktop:** download `wazuh.skill` from the [latest release](https://github.com/xezpeleta/wazuh-skill/releases/latest) and upload it in Settings → Capabilities → Skills.
+**Example: claude.ai / Claude Desktop:** download `wazuh.skill` from the [latest release](https://github.com/xezpeleta/wazuh-skill/releases/latest) and upload it in Settings → Capabilities → Skills.
 
 ## Connect to your Wazuh
 
@@ -50,13 +54,13 @@ WAZUH_DASHBOARD_PASSWORD=...
 # TLS: WAZUH_VERIFY_SSL=false for self-signed lab setups, or WAZUH_CA_CERT=/path/to/ca.pem
 ```
 
-Keep the file readable only by you (`chmod 600`). Claude never needs to see the passwords. Start with a read-only API user and check the connection:
+Keep the file readable only by you (`chmod 600`). The agent never needs to see the passwords. Start with a read-only API user and check the connection:
 
 ```bash
 python3 wazuh/scripts/wazuh_api.py info
 ```
 
-In claude.ai's sandbox the scripts can only reach a manager that the sandbox can reach over the network. For a manager on an internal network, use Claude Code.
+If your agent runs in a cloud sandbox, the scripts can only reach a manager that sandbox can reach over the network. For a manager on an internal network, use an agent that runs on your machine.
 
 ## Evals
 
