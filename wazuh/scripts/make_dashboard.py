@@ -154,8 +154,14 @@ def build(spec):
         h = int(p.get("height", 8 if p["type"] == "metric" else 15))
         if x + w > 48:
             x, y, row_h = 0, y + row_h, 0
+        # "version" is REQUIRED: the dashboard app runs migratePanelsTo730 ->
+        # semver.coerce(panel.version) on open and crashes on null (dashboards
+        # render empty; found on Wazuh 4.14 / OSD 2.19, 2026-12-11). Stamp the
+        # target stack's version - spec key "panel_version", default 2.19.0
+        # (get the real one with `wazuh_api.py dashboard version`).
         panels.append({"panelIndex": str(n + 1), "gridData": {"x": x, "y": y, "w": w, "h": h, "i": str(n + 1)},
-                       "embeddableConfig": {}, "panelRefName": f"panel_{n}"})
+                       "embeddableConfig": {}, "version": spec.get("panel_version", "2.19.0"),
+                       "panelRefName": f"panel_{n}"})
         refs.append({"name": f"panel_{n}", "type": "visualization", "id": vid})
         x += w
         row_h = max(row_h, h)

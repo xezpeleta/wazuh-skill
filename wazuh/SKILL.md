@@ -194,6 +194,9 @@ Read `references/alerts-and-dashboards.md` §6–8.
 - `dashboard import` first checks the objects against the real index pattern: missing fields
   (with "did you mean"), non-aggregatable fields such as `full_log`, and broken references. If it
   refuses, fix the spec. Use `dashboard validate x.ndjson` to check without importing.
+- Every dashboard panel needs a `version`, or the dashboard imports fine but opens **empty**.
+  `make_dashboard.py` sets it from the spec's `panel_version` (use `dashboard version`), and
+  `dashboard import` fills any missing ones from the target dashboard.
 - Read the import response: `success:false` means some objects weren't imported. Fix them and
   re-import. Use `--overwrite` only for your own objects or with the user's OK, and back up first.
 - Report the dashboard title and id, what each panel shows, and the files to keep.

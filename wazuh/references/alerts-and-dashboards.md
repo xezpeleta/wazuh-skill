@@ -115,6 +115,13 @@ python3 $S dashboard import file.ndjson --overwrite         # replace same-id ob
 - Before overwriting, export the current version as a backup.
 - Moving dashboards between environments is export → (fix the index-pattern id if it differs) →
   import.
+- **Import success ≠ the dashboard renders.** The import API accepts objects the browser then
+  rejects: every `panelsJSON` entry must carry a semver `version` field (e.g. `"2.19.0"`), or the
+  dashboard app's panel migration (`migratePanelsTo730` → `semver.coerce(panel.version)`) throws
+  on open and the dashboard renders **empty** (seen on Wazuh 4.14 / OSD 2.19). `dashboard import` fills
+  any missing panel `version` with the dashboard's own version (from `/api/status`, also shown by
+  `dashboard version`) and says so; `dashboard validate` (offline) reports them as errors. When a
+  dashboard opens empty with data present, check the browser console for that TypeError.
 
 ## 7. Building a dashboard with `make_dashboard.py`
 
@@ -146,6 +153,9 @@ python3 scripts/wazuh_api.py dashboard import ssh-overview.ndjson
   `full_log`. `index_pattern_id` must be the *id* (from `dashboard find`), not just the title.
 - The ids come from the titles, so changing the spec and re-importing with `--overwrite`
   updates the dashboard in place. Renaming the dashboard creates a new one.
+- Panel entries are stamped with the spec key `panel_version` (default `2.19.0`). Set it to the
+  target dashboard's version, from `wazuh_api.py dashboard version`; older Wazuh 4.x releases ship
+  older OpenSearch Dashboards. The field is mandatory for the browser-side panel migrations (see §6).
 - After importing, give the user the dashboard's title and id. They open it in the dashboard
   under *Dashboards*, or at `/app/dashboards#/view/<id>`.
 

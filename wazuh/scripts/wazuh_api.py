@@ -635,6 +635,13 @@ def validate_saved_objects(text):
                     problems.append(f"{label}: panel {p_.get('panelIndex')} panelRefName '{prn}' not in references")
                 if not all(k in (p_.get("gridData") or {}) for k in ("x", "y", "w", "h")):
                     problems.append(f"{label}: panel {p_.get('panelIndex')} gridData needs x, y, w, h")
+                pv = p_.get("version")
+                if not isinstance(pv, str) or not SEMVER_RE.match(pv):
+                    problems.append(f"{label}: panel {p_.get('panelIndex')} needs a semver 'version' "
+                                    f"(e.g. '2.19.0') - the dashboard app's panel migration calls "
+                                    f"semver.coerce(panel.version) on open and the dashboard renders "
+                                    f"empty when it is null (seen on OSD 2.19 / Wazuh 4.14). "
+                                    f"`dashboard import` fills it from the dashboard's /api/status")
     return problems, warnings
 
 
@@ -819,7 +826,56 @@ def cmd_sca(args):
     return 0
 
 
+SEMVER_RE = re.compile(r"\s*v?\d+(\.\d+)+")
+
+
+def dashboard_version():
+    """OpenSearch Dashboards version from /api/status, or None."""
+    s, _, d = dashboard_request("GET", "/api/status")
+    if s != 200:
+        return None
+    try:
+        return json.loads(d).get("version", {}).get("number")
+    except ValueError:
+        return None
+
+
+def fill_panel_versions(text, version):
+    """Give every dashboard panel without a semver 'version' the given one. Returns (text, n_filled)."""
+    out, filled = [], 0
+    for line in text.splitlines():
+        try:
+            obj = json.loads(line) if line.strip() else None
+        except ValueError:
+            obj = None
+        if not obj or obj.get("type") != "dashboard" or "panelsJSON" not in obj.get("attributes", {}):
+            out.append(line)
+            continue
+        try:
+            panels = json.loads(obj["attributes"]["panelsJSON"])
+        except ValueError:
+            out.append(line)
+            continue
+        n = 0
+        for p_ in panels:
+            if isinstance(p_, dict) and not (isinstance(p_.get("version"), str) and SEMVER_RE.match(p_["version"])):
+                p_["version"] = version
+                n += 1
+        if n:
+            obj["attributes"]["panelsJSON"] = json.dumps(panels)
+            line = json.dumps(obj, ensure_ascii=False)
+            filled += n
+        out.append(line)
+    return "\n".join(out) + "\n", filled
+
+
 def cmd_dashboard(args):
+    if args.action == "version":
+        v = dashboard_version()
+        if not v:
+            die("could not read the dashboard version from /api/status")
+        print(v)
+        return 0
     if args.action == "find":
         params = {"type": args.type or ["dashboard", "visualization", "index-pattern", "search"],
                   "per_page": args.size}
@@ -868,6 +924,17 @@ def cmd_dashboard(args):
         return 1 if problems else 0
     if args.action == "import":
         data = pathlib.Path(args.file).read_bytes()
+        if '"panelsJSON"' in data.decode(errors="replace"):
+            ver = dashboard_version()
+            if ver:
+                fixed, n = fill_panel_versions(data.decode(), ver)
+                if n:
+                    data = fixed.encode()
+                    print(f"note: {n} dashboard panel(s) had no 'version'; set to {ver} (this dashboard's "
+                          f"version) so the dashboard does not open empty", file=sys.stderr)
+            else:
+                print("warning: could not read the dashboard version from /api/status; panels without "
+                      "'version' will fail validation", file=sys.stderr)
         if not args.no_validate:
             problems, warnings = validate_saved_objects(data.decode())
             for w in warnings:
@@ -973,8 +1040,8 @@ def main():
     sp.add_argument("--level-field", default="rule.level")
     sp.set_defaults(fn=cmd_alerts)
 
-    sp = sub.add_parser("dashboard", help="Wazuh dashboard saved objects: find / export / import")
-    sp.add_argument("action", choices=["find", "export", "import", "validate"])
+    sp = sub.add_parser("dashboard", help="Wazuh dashboard saved objects: find / export / import / validate; version")
+    sp.add_argument("action", choices=["find", "export", "import", "validate", "version"])
     sp.add_argument("file", nargs="?", help="NDJSON file (import)")
     sp.add_argument("--type", action="append",
                     help="dashboard, visualization, index-pattern, search (repeatable; find/export)")

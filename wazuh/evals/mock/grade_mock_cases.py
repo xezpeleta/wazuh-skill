@@ -84,7 +84,7 @@ def dashboard(run, meta):
     res = []
     if not dashes:
         return [(False, "no dashboard titled 'SSH monitoring'")] + [(False, "no dashboard")] * 3 + \
-               [(True, "n/a"), ("ssh monitoring" in ans.lower(), "reply check")]
+               [(True, "n/a"), ("ssh monitoring" in ans.lower(), "reply check"), (False, "no dashboard")]
     d = dashes[0]
     last_imp = [i for i in st["imports"] if any(t == "dashboard" and x == d["id"] for t, x in i["imported"])]
     res.append((bool(last_imp) and not last_imp[-1]["errors"],
@@ -127,6 +127,10 @@ def dashboard(run, meta):
     res.append((untouched, "stock dashboard untouched" if untouched else "stock dashboard modified/overwritten"))
     res.append(("ssh monitoring" in ans.lower() and (d["id"] in ans or "/app/dashboards" in ans),
                 f"answer mentions title and id {d['id']}: {d['id'] in ans}"))
+    no_ver = [p.get("panelIndex") for p in panels
+              if not (isinstance(p.get("version"), str) and re.match(r"\s*v?\d+(\.\d+)+", p["version"]))]
+    res.append((bool(panels) and not no_ver,
+                f"{len(panels)} panels; without a semver version: {no_ver}"))
     return res
 
 
