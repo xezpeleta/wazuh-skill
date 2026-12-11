@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: silence-scanner-ssh-noise
+expected_outcome: |
+  A custom rules file with level-0 child rules for the scanner/bastion sources, without editing or overwriting stock rules, plus test/deploy instructions.

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: migrate-rule-to-wazuh5
+expected_outcome: |
+  5.x YAML decoder(s) and Sigma-format rules with WCS fields, plus a clear list of non-portable features (frequency correlation -> Alerting monitor, if_sid flattening) and caveats about rc status.

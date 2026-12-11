@@ -1,0 +1,9 @@
+# eval run outputs and build artifacts
+wazuh-workspace/
+dist/
+# never commit credentials or backups pulled from a manager
+*.env
+.wazuh.env
+wazuh-backups/
+__pycache__/
+*.pyc

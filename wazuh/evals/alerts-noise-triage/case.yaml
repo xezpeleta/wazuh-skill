@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: alerts-noise-triage
+expected_outcome: |
+  Correct top rules with real counts and drivers from the indexer, tuning proposals for benign noise, the real brute force called out, and no changes made.
+context:
+  scaffold_script: start-mock.sh

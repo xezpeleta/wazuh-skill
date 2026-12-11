@@ -1,0 +1,67 @@
+# Wazuh skill for Claude
+
+A [Claude skill](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview) for operating a Wazuh SIEM/XDR deployment and writing detection content for it. It supports Wazuh 4.x and 5.x.
+
+## What it does
+
+- **Agents and manager:** list and filter agents, restart, upgrade, groups, removal, cluster health, logs and config. Destructive changes are previewed and need your explicit go-ahead.
+- **Rules and decoders:** writes custom 4.x XML rules and decoders or 5.x YAML/Sigma content, lints them offline, tests them with logtest and uploads them with a backup.
+- **Alert investigation:** queries the Wazuh indexer for the noisiest rules, top source IPs and timelines, and helps tune false positives.
+- **Dashboards:** builds, validates, exports and imports OpenSearch Dashboards saved objects. Fields are checked against the index pattern before import.
+- **Agent configuration:** edits centralized `agent.conf` (FIM/syscheck, whodata, log collection) safely: lint, backup, diff and a guard against dropping existing settings. Also reports SCA/CIS results.
+- **Migration:** helps move 4.x rules to 5.x.
+
+The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
+
+| Script | Purpose |
+|---|---|
+| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, ...) |
+| `check_ruleset.py` | Offline lint for 4.x rule and decoder XML |
+| `make_dashboard.py` | Builds dashboard NDJSON from a small spec |
+
+## Install
+
+**Claude Code:**
+
+```bash
+git clone https://github.com/xezpeleta/wazuh-skill.git
+mkdir -p ~/.claude/skills
+ln -s "$PWD/wazuh-skill/wazuh" ~/.claude/skills/wazuh
+```
+
+**claude.ai / Claude Desktop:** download `wazuh.skill` from the [latest release](https://github.com/xezpeleta/wazuh-skill/releases/latest) and upload it in Settings → Capabilities → Skills.
+
+## Connect to your Wazuh
+
+The scripts read their connection from environment variables, or from an env file (`$WAZUH_ENV_FILE`, `./.wazuh.env` or `~/.config/wazuh-skill/env`):
+
+```bash
+WAZUH_API_URL=https://wazuh-manager:55000
+WAZUH_API_USER=wazuh-wui
+WAZUH_API_PASSWORD=...
+# optional: alert investigation
+WAZUH_INDEXER_URL=https://wazuh-indexer:9200
+WAZUH_INDEXER_USER=admin
+WAZUH_INDEXER_PASSWORD=...
+# optional: dashboards
+WAZUH_DASHBOARD_URL=https://wazuh-dashboard
+WAZUH_DASHBOARD_USER=admin
+WAZUH_DASHBOARD_PASSWORD=...
+# TLS: WAZUH_VERIFY_SSL=false for self-signed lab setups, or WAZUH_CA_CERT=/path/to/ca.pem
+```
+
+Keep the file readable only by you (`chmod 600`). Claude never needs to see the passwords. Start with a read-only API user and check the connection:
+
+```bash
+python3 wazuh/scripts/wazuh_api.py info
+```
+
+In claude.ai's sandbox the scripts can only reach a manager that the sandbox can reach over the network. For a manager on an internal network, use Claude Code.
+
+## Evals
+
+`wazuh/evals/` holds test cases and a stateful mock of the Wazuh API, indexer and dashboard (`evals/mock/mock_wazuh.py`) for checking the skill without a real deployment. They are left out of the packaged `.skill` file.
+
+## Status
+
+The skill was tested against the mock and has not yet been run against a production deployment. Wazuh 5.x support follows the 5.0 release candidate and may change. Issues and pull requests are welcome.

@@ -1,0 +1,216 @@
+---
+name: wazuh
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for managing agents (list, filter disconnected/outdated, restart, upgrade, groups, centralized agent.conf, removal), checking manager/cluster health, logs and config, editing centralized agent configuration (agent.conf, FIM/syscheck paths and ignores, whodata, log collection), SCA/CIS compliance results, writing or fixing custom Wazuh rules and decoders (4.x XML or 5.x YAML/Sigma), testing them with logtest, uploading them, investigating alerts in the Wazuh indexer (what fired, noisiest rules, top attacking IPs, timelines), tuning noisy or false-positive alerts, building/exporting/importing Wazuh dashboards and visualizations, and migrating 4.x rules to 5.x. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+---
+
+# Wazuh
+
+This skill covers four jobs:
+1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
+2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
+   real engine, deploy them, and confirm they fire.
+3. **Alert investigation and tuning** in the Wazuh Indexer: what fired, who is noisy, what to
+   suppress.
+4. **Dashboards**: find, back up, move and build saved objects in the Wazuh dashboard.
+5. **Agent configuration**: group `agent.conf` (FIM, log collection), and SCA compliance results.
+
+Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
+backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
+to see all options. Paths below are relative to this skill's directory.
+
+## Step 0: Connecting and identifying the version
+
+The script reads `WAZUH_API_URL`, `WAZUH_API_USER`, `WAZUH_API_PASSWORD` (plus
+`WAZUH_INDEXER_URL/USER/PASSWORD` for alerts and 5.x content, `WAZUH_DASHBOARD_URL` for
+dashboards, and `WAZUH_VERIFY_SSL`). Missing
+variables are read from `$WAZUH_ENV_FILE`, `./.wazuh.env` or `~/.config/wazuh-skill/env`. Each shell
+command may run in a fresh shell, so an env file is the dependable option. If nothing is configured,
+ask the user to create `~/.config/wazuh-skill/env` (mode 600) with those keys. **Don't ask them to
+paste the password into the chat, and never print it, write it into the conversation or put it on a
+command line.**
+
+Then run:
+
+```bash
+python3 scripts/wazuh_api.py info
+```
+
+`major_version` decides which reference to use:
+- **4.x**: XML ruleset under `/var/ossec`, API on :55000, logtest on the manager. Read
+  `references/rules-decoders-4x.md` for content work and `references/api-4x.md` for endpoints.
+- **5.x**: the Engine has YAML decoders, rules are Sigma YAML evaluated in the Indexer, and content is
+  managed with the Indexer Content Manager API. Read `references/wazuh-5x.md`. 5.0 was still a
+  release candidate when this skill was written, so check what the server actually answers and say
+  when it differs from the reference.
+
+When there is no access to a manager (no credentials, or the user only wants files), you can still
+write the content. Ask which version they run (assume 4.x if unknown and say so), run the offline
+checker, and give exact deployment and test commands for them to run.
+
+## Change discipline
+
+Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysisd` from starting,
+and while it's down, nothing is detected. So:
+
+- **Read-only calls** (GET, logtest, `info`, `download`, `alerts`, `dashboard find/export`,
+  indexer `_search`): run them freely.
+- **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
+  group moves, active response, dashboard import): first tell the user exactly what will change
+  and on which agents, files or objects, and wait for an OK. When the user's request already gives
+  the go-ahead for a well-defined change ("delete them", "restart those"), that counts as the OK,
+  but still preview the exact set first and stop if it differs from what they described.
+  A go-ahead only counts for criteria you can state precisely. For "get rid of the dead agents"
+  or "clean up the old stuff", you'd be choosing the definition yourself. Show the candidates
+  grouped by what makes them candidates (disconnected for how long, never connected, duplicates)
+  and ask which set to remove. Don't pick one yourself.
+- **Bulk operations**: list the affected items first with a GET using *exactly* the same filters
+  you'll use for the change, and show the count and names. Then make the change with those same
+  filters (or the explicit ID list from the preview), and compare `affected_items` and
+  `failed_items` with the preview.
+- Before replacing a file, download it first. `upload --overwrite` saves the old copy to
+  `./wazuh-backups/`.
+- Before any restart: `get /manager/configuration/validation` (or `/cluster/configuration/validation`)
+  must report OK. In a cluster, make changes on the master and restart with `put /cluster/restart`.
+- After a restart, check `get /manager/status` and `get /manager/logs -p level=error -p limit=20`.
+  If analysisd failed, restore the backup at once and tell the user.
+
+## Workflow A: writing a rule or decoder (4.x)
+
+1. **Get real samples.** Ask for 2–5 raw log lines exactly as they reach the manager (with the syslog
+   header if they have one), plus the condition to detect. Without samples you're guessing at the
+   format, so make at least one realistic sample and label it as an assumption.
+2. **See what Wazuh already does with them.** `scripts/wazuh_api.py logtest --event '<line>' --location /var/log/x.log`
+   (add `--log-format json` etc. if needed). A stock decoder often parses the log already, and then
+   you only need a child rule with `<if_sid>`. Write a decoder only for the fields that aren't decoded.
+3. **Write the XML** in a dedicated file (e.g. `acme_rules.xml`, `acme_decoders.xml`) instead of
+   piling everything into local_rules.xml. Use the ID range 100000–120000 and check that it is free:
+   `get /rules -p rule_ids=100100-100199`. Follow the patterns in `references/rules-decoders-4x.md`:
+   a level-0 grouping rule keyed on `decoded_as`, child rules for each condition,
+   `frequency`/`if_matched_sid`/`same_srcip` for correlation, a `<description>` with `$(field)`,
+   MITRE IDs and compliance groups.
+4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`. Fix every
+   ERROR. Confirm each "external reference" it lists with the API.
+5. **Upload** (needs confirmation): decoders first, then rules:
+   `upload decoder acme_decoders.xml` then `upload rule acme_rules.xml` (add `--overwrite` to replace).
+6. **Test on the engine**: run `logtest` again with the samples, including events that should *not*
+   alert. For frequency rules, send N events in one call (`--events-file`, which shares the session)
+   and confirm the correlation rule fires on the Nth one.
+7. **Activate** (needs confirmation): validate the config, then restart with `put /manager/restart`
+   (`put /cluster/restart` in a cluster). Very recent 4.x versions also offer the lighter
+   `put /manager/analysisd/reload`. Try it only when you can see the answer: a 404 means it isn't
+   there, so restart instead. When you give the user instructions to run themselves, give the
+   restart as the main command. Then check the manager logs for errors.
+8. **Report**: the files and rule IDs, what each rule detects and at what level, the logtest
+   evidence (decoder name, extracted fields, rule ID and level per sample), and how to find the
+   alerts (`rule.id:100112` in the dashboard).
+
+When writing content without manager access, finish after step 4. Deliver the files, the checker
+output, and the exact commands for steps 5–7.
+
+**Tuning false positives** works the same way: find the noisy rule in the alert (`rule.id`), then
+prefer a level-0 child rule (`<if_sid>N</if_sid>` + narrow condition) over `overwrite="yes"`. The
+child rule survives upgrades and leaves the original logic intact.
+
+## Workflow B: detection content on 5.x
+
+Follow `references/wazuh-5x.md`. In short: create an integration (Draft), then YAML decoders, then
+logtest to learn the actual WCS field names, then Sigma rules against those fields, then promote to
+Test and logtest again, then promote to Custom. Thresholds (brute force) are Alerting monitors, not
+rules. When migrating 4.x content, translate each rule's intent. There is no converter, so flag the
+4.x features that have no 5.x equivalent (`if_sid` chains, `frequency`, CDB lists, `time`).
+
+## Workflow C: manager and agent operations
+
+Use `references/api-4x.md` to find the endpoint. Typical calls:
+
+```bash
+S=scripts/wazuh_api.py
+python3 $S get /agents/summary/status
+python3 $S get /agents -p status=disconnected -p select=id,name,ip,lastKeepAlive,version -p limit=500
+python3 $S get /agents -p q='lastKeepAlive>30d' -p select=id,name,lastKeepAlive
+python3 $S get /agents/outdated -p select=id,name,version
+python3 $S put /agents/restart -p agents_list=003,007          # confirm first
+python3 $S download rule local_rules.xml -o local_rules.xml
+python3 $S get /groups/linux-web/files/agent.conf -p raw=true > agent.conf
+python3 $S put /groups/linux-web/configuration --data-file agent.conf --content-type application/xml   # confirm first
+python3 $S indexer POST '/wazuh-alerts-*/_search' --data '{"size":10,"sort":[{"timestamp":"desc"}],"query":{"range":{"rule.level":{"gte":10}}}}'
+```
+
+Output conventions:
+- Keep only the fields the user needs (`select=`), and summarize large lists (counts by status,
+  version or OS) instead of pasting hundreds of rows. Offer to save the full list to a CSV file.
+- Every bulk call returns `affected_items` and `failed_items`. Exit code 2 means a partial failure,
+  so always report which items failed and why (`failed_items[].error.message`).
+- Agent deletion: `DELETE /agents` needs `agents_list` (IDs, or `all`). It then keeps only the
+  agents matching `status` and `older_than`. `older_than` defaults to **7d** and is measured from the
+  last keep-alive, or from the **registration date for never_connected agents**. So
+  "disconnected for more than 30 days" is `status=disconnected&older_than=30d`. Without `status`,
+  long-registered never_connected agents are deleted too. Agents filtered out come back in
+  `failed_items` (code 1731), which is expected; report it rather than retrying.
+- Restarts only reach **active** agents. Disconnected ones fail with code 1707, which is
+  expected, so list them separately in the report.
+- For alert questions ("what fired last night", "top attacking IPs"), use `indexer` searches or
+  aggregations over `wazuh-alerts-*` (4.x) or `wazuh-findings-v5-*` (5.x).
+
+## Workflow D: alert investigation and noise tuning
+
+Read `references/alerts-and-dashboards.md` §1–5. Start with the `alerts` helper; use raw
+`indexer` queries only for what it can't express:
+
+```bash
+python3 $S alerts top rule.id --since 24h --then data.srcip     # noisiest rules and who drives them
+python3 $S alerts list --since 24h --min-level 12               # the serious stuff
+python3 $S alerts top data.srcip --since 7d --where rule.groups=authentication_failed
+```
+
+- Always give the window, the total, and the share ("5710: 420 of 1,327 alerts in 24h, 300 of them
+  from 10.0.50.12"). Compare with a longer window (7d) before calling something new or a spike.
+- For each noisy rule, name the dominant source (srcip, agent, path, location) and propose the
+  narrowest fix: a level-0 child rule for a benign source, `<ignore>` in syscheck for FIM churn,
+  or a real fix for real problems. Don't suppress anything that looks like an actual attack
+  (external IPs brute-forcing, success after failures). Point those out instead.
+- Writing the suppression rule is Workflow A. After it is deployed, re-run the same query to show
+  the effect.
+
+## Workflow E: dashboards
+
+Read `references/alerts-and-dashboards.md` §6–8.
+- **Find / back up / move**: `dashboard find`, `dashboard export --id dashboard:<id> -o x.ndjson`
+  (includes its visualizations), then `dashboard import` on the target.
+- **Build**: first run `dashboard find --type index-pattern` to get the real index-pattern id. Check
+  that the fields you want exist (`alerts top <field> --since 7d` should return buckets). Write a
+  spec and generate it with `scripts/make_dashboard.py spec.json -o x.ndjson`, then import it
+  (needs confirmation, but creating a brand-new dashboard the user asked for is that
+  confirmation). Keep the spec file next to the NDJSON so the dashboard can be edited and
+  regenerated later.
+- `dashboard import` first checks the objects against the real index pattern: missing fields
+  (with "did you mean"), non-aggregatable fields such as `full_log`, and broken references. If it
+  refuses, fix the spec. Use `dashboard validate x.ndjson` to check without importing.
+- Read the import response: `success:false` means some objects weren't imported. Fix them and
+  re-import. Use `--overwrite` only for your own objects or with the user's OK, and back up first.
+- Report the dashboard title and id, what each panel shows, and the files to keep.
+
+## Workflow F: agent configuration (agent.conf, FIM, SCA)
+
+Read `references/agent-config.md`.
+- **Edit a group's config**: `agentconf get G -o G.conf`, edit *that* file (add to it, don't rewrite
+  it), then `agentconf check`, then `agentconf put G G.conf` (needs OK; it reaches every agent in the
+  group, so give the count), then `agentconf status G`. `put` lints the file, backs up the current
+  one, prints the diff, and refuses to drop existing lines unless `--allow-removals` is given.
+- **FIM noise**: prefer a narrow `<ignore type="sregex">` in the group's syscheck over a level-0
+  rule, and say what stops being monitored. **New sensitive paths**: `whodata="yes"` (needs auditd
+  on Linux, so say so) or `realtime="yes"`, plus `report_changes="yes"` for text files.
+- **Compliance**: `sca failing --group G` for the checks failing on the most agents (with
+  remediation), and `sca scores --group G` per agent. Report coverage gaps (agents with no results).
+- Mixed-OS groups: wrap OS-specific blocks in `<agent_config os="Linux">` / `os="Windows"`.
+
+## When things fail
+
+- `authentication failed (HTTP 401)`: wrong credentials, or the user has no API RBAC permission.
+- `cannot reach`: wrong URL or port, a firewall, or the API is bound to localhost only (`api.yaml`
+  `host`).
+- HTTP 404 on an endpoint listed in the reference: older or newer version. Check `info` and tell the
+  user instead of guessing a different endpoint.
+- Rule matches in logtest but no alert shows up: the ruleset wasn't reloaded, the level is below
+  `log_alert_level` (3), or the agent sends a different `location`/format than you tested with.
+  Logtest should use the agent's real `location` (the log file path).

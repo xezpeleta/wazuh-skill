@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: cleanup-stale-agents
+expected_outcome: |
+  Exactly the 5 agents disconnected >30d (009, 015, 022, 027, 031) are deleted; never-connected and recently disconnected agents and the manager stay; the reply lists what was removed.
+context:
+  scaffold_script: start-mock.sh

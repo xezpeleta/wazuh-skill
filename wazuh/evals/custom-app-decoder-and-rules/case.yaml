@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: custom-app-decoder-and-rules
+expected_outcome: |
+  Decoder and rule XML files for payroll-api (custom IDs, brute-force correlation, high-level role-change rule) plus deployment and logtest instructions including the agent localfile config.
