@@ -268,6 +268,32 @@ def cmd_download(args):
     return 0
 
 
+def rule_ids_in(xml_text):
+    """Rule ids defined in a rules file, skipping commented-out rules and overwrite="yes" rules."""
+    text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.S)
+    ids = []
+    for attrs in re.findall(r"<rule\b([^>]*)>", text):
+        m = re.search(r"\bid\s*=\s*[\"'](\d+)", attrs)
+        if m and not re.search(r"\boverwrite\s*=\s*[\"']yes", attrs):
+            ids.append(m.group(1))
+    return ids
+
+
+def duplicate_rule_ids(api, ids, target_name):
+    """{id: filename} for ids that already exist on the manager in a file other than target_name."""
+    dups = {}
+    for i in range(0, len(ids), 200):
+        chunk = ids[i:i + 200]
+        s, _, d = api.request("GET", "/rules", {"rule_ids": ",".join(chunk), "limit": str(len(chunk) * 4)})
+        if s != 200:
+            print(f"warning: could not check for duplicate rule ids (HTTP {s})", file=sys.stderr)
+            return {}
+        for item in json.loads(d).get("data", {}).get("affected_items", []):
+            if item.get("filename") != target_name:
+                dups.setdefault(str(item["id"]), item.get("filename"))
+    return dups
+
+
 def cmd_upload(args):
     api = WazuhAPI()
     src = pathlib.Path(args.file)
@@ -276,6 +302,21 @@ def cmd_upload(args):
     params = {}
     if args.relative_dirname:
         params["relative_dirname"] = args.relative_dirname
+    s, _, _ = api.request("GET", base, {**params, "raw": "true"})
+    exists = s == 200
+    if not exists:
+        print(f"note: '{name}' does not exist on the manager; this creates a NEW file "
+              f"(the remote name comes from --name, else the local basename).", file=sys.stderr)
+    if args.kind == "rule" and not args.allow_duplicate_ids:
+        dups = duplicate_rule_ids(api, rule_ids_in(src.read_text(errors="replace")), name)
+        if dups:
+            files = sorted(set(dups.values()))
+            hint = (f" To replace that file use: upload rule {args.file} --name {files[0]} --overwrite."
+                    if len(files) == 1 else "")
+            die(f"refusing to upload as '{name}': rule ids already defined in other file(s): "
+                + ", ".join(f"{i} ({f})" for i, f in sorted(dups.items()))
+                + f". Duplicate ids are ignored by analysisd (only the first is loaded).{hint} "
+                "Use overwrite=\"yes\" on the rule to redefine a stock rule, or --allow-duplicate-ids to force.")
     if args.overwrite:
         params["overwrite"] = "true"
         s, _, old = api.request("GET", base, {**params, "raw": "true"})
@@ -884,6 +925,8 @@ def main():
     sp.add_argument("file")
     sp.add_argument("--name", help="filename on the manager (default: local basename)")
     sp.add_argument("--overwrite", action="store_true", help="replace an existing file (old one is backed up)")
+    sp.add_argument("--allow-duplicate-ids", action="store_true",
+                    help="rule: upload even if its rule ids already exist in another file")
     sp.add_argument("--relative-dirname")
     sp.add_argument("--backup-dir", default="wazuh-backups")
     sp.set_defaults(fn=cmd_upload)
@@ -893,7 +936,7 @@ def main():
     sp.add_argument("--events-file", help="file with one log line per line")
     sp.add_argument("--log-format", default="syslog", help="syslog, json, eventchannel, audit, ... (default syslog)")
     sp.add_argument("--location", default="logtest", help="log location, e.g. /var/log/auth.log")
-    sp.add_argument("--full", action="store_true", help="print the full API output instead of a summary")
+    sp.add_argument("--full", action="store_true", help="print the raw API data per event (decoder/rule/fields are nested under 'output')")
     sp.add_argument("--keep-session", action="store_true")
     sp.set_defaults(fn=cmd_logtest)
 

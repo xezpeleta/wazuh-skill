@@ -249,3 +249,23 @@ the parent on the stable part of the line instead, and check logtest **Phase 1**
 - Rule matches in logtest but no alert in the dashboard: the level is below `log_alert_level`,
   the manager wasn't restarted/reloaded, or the agent sends the log with a different
   `location`/format than the one tested.
+- **A custom root rule cannot take over an event a stock root rule already matched.** analysisd
+  tries root rules (no `if_sid`/`if_group`/`if_matched_*`) in load order, takes the first that
+  matches, then descends into its children. Stock rules load first, so if e.g. 2501 matches the line,
+  your root rule (even `decoded_as json` with a matching `pcre2`) never fires. To change the
+  outcome, hang a child on the stock rule (`<if_sid>2501</if_sid>` plus a narrow condition) or
+  redefine it with `overwrite="yes"`. Confirm with logtest using the real line, `--location` and
+  `--log-format`, and check which rule ID wins.
+- **`<field name="...">` takes the decoded field path without the `data.` prefix.** For
+  `data.gworkspace.application` write `<field name="gworkspace.application">`. The `data.` prefix
+  only exists in the indexer. It works only for dynamic fields; static ones (`srcuser`, `dstuser`,
+  `srcip`, ...) are rejected ("Field is static") and have their own options: `<user>` (matches the
+  decoded user), `<srcip>`, `<dstip>`, `<srcport>`, `<dstport>`, `<url>`, `<action>`, `<status>`,
+  `<id>`, `<protocol>`, `<system_name>`, `<extra_data>`. There is no `<dstuser>` option. If none
+  fits, match the text with `<regex>`/`<match>` on the full log.
+- **JSON producers differ in spacing**: some emit `"user": "x"`, others (such as docker json-file
+  envelopes) `"user":"x"`. Regexes over JSON text should use `"user":\s*"`.
+- **An `if_sid` child that never matches**: look in `ossec.log` or the logtest messages for
+  `Signature ID 'X' was not found`. The parent must already be loaded. Rule directories load in
+  the `<rule_dir>` order of `ossec.conf` (stock `ruleset/rules` before `etc/rules`), files
+  alphabetically within each.

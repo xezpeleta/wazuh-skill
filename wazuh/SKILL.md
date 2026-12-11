@@ -93,9 +93,16 @@ and while it's down, nothing is detected. So:
    ERROR. Confirm each "external reference" it lists with the API.
 5. **Upload** (needs confirmation): decoders first, then rules:
    `upload decoder acme_decoders.xml` then `upload rule acme_rules.xml` (add `--overwrite` to replace).
+   The file on the manager is named after the **local basename** unless you pass `--name`: uploading
+   a working copy like `/tmp/live-local_rules.xml` would create a second rules file. To replace a
+   file, use `--name local_rules.xml --overwrite`. `upload rule` refuses when the file's rule IDs
+   already exist in another file (duplicate IDs are silently ignored by analysisd), and says which
+   file to target. Afterwards, `get /rules/files` should show no unexpected new file.
 6. **Test on the engine**: run `logtest` again with the samples, including events that should *not*
    alert. For frequency rules, send N events in one call (`--events-file`, which shares the session)
-   and confirm the correlation rule fires on the Nth one.
+   and confirm the correlation rule fires on the Nth one. The default output is a per-event
+   summary (`decoder`, `decoded_fields`, `rule`, `alert`, `messages`); with `--full` the raw API
+   data is returned and the decoder/rule/fields sit under `output`.
 7. **Activate** (needs confirmation): validate the config, then restart with `put /manager/restart`
    (`put /cluster/restart` in a cluster). Very recent 4.x versions also offer the lighter
    `put /manager/analysisd/reload`. Try it only when you can see the answer: a 404 means it isn't
@@ -202,7 +209,9 @@ Read `references/agent-config.md`.
   rule, and say what stops being monitored. **New sensitive paths**: `whodata="yes"` (needs auditd
   on Linux, so say so) or `realtime="yes"`, plus `report_changes="yes"` for text files.
 - **Compliance**: `sca failing --group G` for the checks failing on the most agents (with
-  remediation), and `sca scores --group G` per agent. Report coverage gaps (agents with no results).
+  remediation), and `sca scores --group G` per agent
+  (output: `results[]` with `agent`, `id`, `status`, `policy`, `score`, `pass`, `fail`, `end_scan`,
+  lowest score first, plus `skipped` for agents without results). Report coverage gaps (agents with no results).
 - Mixed-OS groups: wrap OS-specific blocks in `<agent_config os="Linux">` / `os="Windows"`.
 
 ## When things fail
