@@ -1,6 +1,7 @@
 ---
 name: wazuh
 description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for managing agents (list, filter disconnected/outdated, restart, upgrade, groups, centralized agent.conf, removal), checking manager/cluster health, logs and config, editing centralized agent configuration (agent.conf, FIM/syscheck paths and ignores, whodata, log collection), SCA/CIS compliance results, writing or fixing custom Wazuh rules and decoders (4.x XML or 5.x YAML/Sigma), testing them with logtest, uploading them, investigating alerts in the Wazuh indexer (what fired, noisiest rules, top attacking IPs, timelines), tuning noisy or false-positive alerts, building/exporting/importing Wazuh dashboards and visualizations, and migrating 4.x rules to 5.x. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+license: MIT
 ---
 
 # Wazuh

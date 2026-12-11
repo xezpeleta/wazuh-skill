@@ -65,3 +65,7 @@ In claude.ai's sandbox the scripts can only reach a manager that the sandbox can
 ## Status
 
 The skill was tested against the mock and has not yet been run against a production deployment. Wazuh 5.x support follows the 5.0 release candidate and may change. Issues and pull requests are welcome.
+
+## License
+
+[MIT](LICENSE)
