@@ -68,7 +68,20 @@ If your agent runs in a cloud sandbox, the scripts can only reach a manager that
 
 ## Status
 
-The skill was tested against the mock and has not yet been run against a production deployment. Wazuh 5.x support follows the 5.0 release candidate and may change. Issues and pull requests are welcome.
+Used in production on Wazuh 4.14 (OpenSearch Dashboards 2.19). Fixes from that use are in the [releases](https://github.com/xezpeleta/wazuh-skill/releases).
+
+| Area | Status |
+|---|---|
+| Connection, `info`, server API reads | Tested in production |
+| Rules and decoders: `check_ruleset.py`, `download`/`upload`, `logtest` (including frequency rules), validate and restart | Tested in production |
+| Alert investigation (`alerts`, raw indexer queries) | Tested in production |
+| Dashboards: `make_dashboard.py`, `find`/`export`/`validate`/`import` | Tested in production |
+| Agent configuration (`agentconf`), SCA reports | Tested against the mock only |
+| Agent restart, upgrade and removal | Tested against the mock only |
+| Dashboard multi-tenancy | Not tested yet |
+| Wazuh 5.x content | Written against the 5.0 release candidate; may change |
+
+Issues and pull requests are welcome, especially reports from other Wazuh versions.
 
 ## License
 
