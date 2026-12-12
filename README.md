@@ -10,6 +10,7 @@ It follows the open Agent Skills format (a `SKILL.md` with instructions, plus re
 - **Rules and decoders:** writes custom 4.x XML rules and decoders or 5.x YAML/Sigma content, lints them offline, tests them with logtest and uploads them with a backup.
 - **Alert investigation:** queries the Wazuh indexer for the noisiest rules, top source IPs and timelines, and helps tune false positives.
 - **Dashboards:** builds, validates, exports and imports OpenSearch Dashboards saved objects. Fields are checked against the index pattern before import.
+- **Indexer monitors and retention:** builds Alerting monitors (threshold, password-spray and silent-agent alerts to a webhook, Slack, Teams or email), dry-runs them before saving, and manages ISM retention policies with a preview of what would be deleted.
 - **Agent configuration:** edits centralized `agent.conf` (FIM/syscheck, whodata, log collection) safely: lint, backup, diff and a guard against dropping existing settings. Also reports SCA/CIS results.
 - **Migration:** helps move 4.x rules to 5.x.
 
@@ -17,7 +18,7 @@ The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
 | Script | Purpose |
 |---|---|
-| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, ...) |
+| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `monitor`, `ism`, ...) |
 | `check_ruleset.py` | Offline lint for 4.x rule and decoder XML |
 | `make_dashboard.py` | Builds dashboard NDJSON from a small spec |
 
@@ -43,7 +44,7 @@ The scripts read their connection from environment variables, or from an env fil
 WAZUH_API_URL=https://wazuh-manager:55000
 WAZUH_API_USER=wazuh-wui
 WAZUH_API_PASSWORD=...
-# optional: alert investigation
+# optional: alert investigation, monitors, retention
 WAZUH_INDEXER_URL=https://wazuh-indexer:9200
 WAZUH_INDEXER_USER=admin
 WAZUH_INDEXER_PASSWORD=...

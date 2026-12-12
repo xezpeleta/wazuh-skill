@@ -154,7 +154,10 @@ falsepositives: ["Users mistyping their password"]
   CDB lists (→ KVDB lookups in decoders), `time`/`weekday`, `noalert` (→ `enabled: false`), `overwrite`.
 - **Thresholds / brute force**: use an Indexer *Alerting* bucket-level monitor over
   `wazuh-findings-v5-*` (`POST /_plugins/_alerting/monitors`), aggregated by e.g. `wazuh.agent.name` +
-  `source.ip`, that triggers at N findings in a time window.
+  `source.ip`, that triggers at N findings in a time window. `references/monitors-and-retention.md`
+  covers monitors as tested on 4.14 (OpenSearch 2.19). On 5.x, use `--time-field @timestamp` with
+  `monitor check`, and **[unverified]** field names from the findings index (check them with
+  `_field_caps`).
 
 ## 6. Migrating 4.x XML → 5.x
 

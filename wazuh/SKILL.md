@@ -1,12 +1,12 @@
 ---
 name: wazuh
-description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for managing agents (list, filter disconnected/outdated, restart, upgrade, groups, centralized agent.conf, removal), checking manager/cluster health, logs and config, editing centralized agent configuration (agent.conf, FIM/syscheck paths and ignores, whodata, log collection), SCA/CIS compliance results, writing or fixing custom Wazuh rules and decoders (4.x XML or 5.x YAML/Sigma), testing them with logtest, uploading them, investigating alerts in the Wazuh indexer (what fired, noisiest rules, top attacking IPs, timelines), tuning noisy or false-positive alerts, building/exporting/importing Wazuh dashboards and visualizations, and migrating 4.x rules to 5.x. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for managing agents (list, filter disconnected/outdated, restart, upgrade, groups, centralized agent.conf, removal), checking manager/cluster health, logs and config, editing centralized agent configuration (agent.conf, FIM/syscheck paths and ignores, whodata, log collection), SCA/CIS compliance results, writing or fixing custom Wazuh rules and decoders (4.x XML or 5.x YAML/Sigma), testing them with logtest, uploading them, investigating alerts in the Wazuh indexer (what fired, noisiest rules, top attacking IPs, timelines), tuning noisy or false-positive alerts, building/exporting/importing Wazuh dashboards and visualizations, Indexer Alerting monitors and notification channels (threshold, spread and silent-agent alerts to Slack, Teams, email or webhooks), index retention with ISM policies (old alerts, full indexer disk), and migrating 4.x rules to 5.x. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
 license: MIT
 ---
 
 # Wazuh
 
-This skill covers four jobs:
+This skill covers six jobs:
 1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
 2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
    real engine, deploy them, and confirm they fire.
@@ -14,6 +14,8 @@ This skill covers four jobs:
    suppress.
 4. **Dashboards**: find, back up, move and build saved objects in the Wazuh dashboard.
 5. **Agent configuration**: group `agent.conf` (FIM, log collection), and SCA compliance results.
+6. **Indexer monitors and retention**: Alerting monitors that notify a channel, and ISM policies that
+   delete old indices.
 
 Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
 backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
@@ -54,9 +56,11 @@ Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysi
 and while it's down, nothing is detected. So:
 
 - **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
-  indexer `_search`): run them freely.
+  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`): run them freely.
+  `monitor run` is a dry run and sends nothing.
 - **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
-  group moves, active response, dashboard import): first tell the user exactly what will change
+  group moves, active response, dashboard import, `monitor put`, `monitor test-channel`, creating a
+  channel, `ism apply`): first tell the user exactly what will change
   and on which agents, files or objects, and wait for an OK. When the user's request already gives
   the go-ahead for a well-defined change ("delete them", "restart those"), that counts as the OK,
   but still preview the exact set first and stop if it differs from what they described.
@@ -257,9 +261,54 @@ Read `references/agent-config.md`.
   lowest score first, plus `skipped` for agents without results). Report coverage gaps (agents with no results).
 - Mixed-OS groups: wrap OS-specific blocks in `<agent_config os="Linux">` / `os="Windows"`.
 
+## Workflow G: Indexer monitors and retention
+
+Read `references/monitors-and-retention.md`. Decide first whether this needs a monitor at all (§1):
+- A per-host correlation within minutes is an analysisd rule (Workflow A).
+- One notification per alert is the manager's `<integration>`.
+- Monitors are for counts across agents, long windows, distinct values, and the absence of events.
+
+**Monitors:**
+1. `monitor channels` lists the notification channels. If there isn't one, ask the user for one.
+2. Write the monitor JSON from a recipe in §5, then run `monitor check m.json` and fix every ERROR.
+3. `monitor run m.json` is a dry run that sends nothing. Show the user the hit and bucket counts, the
+   buckets that trigger, and the rendered message. Set the threshold from those numbers, and say how
+   often it would have fired on current data.
+4. `monitor put m.json` saves it (a change). `--overwrite` replaces an existing monitor and backs it up.
+5. Prove it end to end: send a synthetic burst from TEST-NET IPs, then after one interval run
+   `monitor alerts --monitor NAME`, and ask the user to confirm the message arrived.
+
+Pitfalls:
+- Bucket-level message templates get counts only from `ctx.results` with a `terms` aggregation.
+  `agg_alert_content` and `composite` render empty.
+- Query-level actions repeat on every run unless throttled.
+- Doc-level monitors refuse `wazuh-alerts-*`.
+- `monitor run` exits 2 when shards failed: the counts are low. That's usually a field mapped as
+  text in some index.
+
+**Retention (ISM):**
+1. `ism show` gives the policies, then per index family the size, oldest age, how many indices are
+   managed, and failed actions. Turn that into GB per day, and tell the user what the retention they
+   ask for will cost in disk.
+2. The retention period is the user's decision (compliance). Write the policy from §8, then run
+   `ism check policy.json --id NAME`. Never use a `wazuh-*` pattern: it would delete
+   `wazuh-states-*`, the inventory and vulnerability state.
+3. `ism apply` saves the policy. Only indices created after that get it.
+   - `--attach-existing` manages the existing indices too. It refuses, and lists them, when that
+     would delete indices right away. Show the user that list and re-run with `--yes` only after
+     their OK.
+   - Updating a policy needs `--overwrite --update-managed`, or indices already on it keep the old
+     version.
+4. Run `ism show` again after a few ISM cycles: indices managed, nothing failed. Report the
+   deletions.
+
 ## When things fail
 
 - `authentication failed (HTTP 401)`: wrong credentials, or the user has no API RBAC permission.
+- `no permissions for [cluster:admin/opendistro/alerting/...]` or `.../ism/...` (HTTP 403 from the
+  indexer): the indexer user lacks a role, such as `alerting_read_access` or `alerting_full_access`,
+  `notifications_read_access` or `notifications_full_access`, or `index_management_full_access`.
+  Ask the admin to map one. Don't switch to other credentials yourself.
 - `cannot reach`: wrong URL or port, a firewall, or the API is bound to localhost only (`api.yaml`
   `host`).
 - HTTP 404 on an endpoint listed in the reference: older or newer version. Check `info` and tell the

@@ -30,6 +30,8 @@ Sub-commands (run with -h for details):
   dashboard find|export|import|validate   Wazuh dashboard saved objects (import validates fields first)
   agentconf get|check|put|status         group agent.conf with lint, backup, diff and removal guard
   sca scores|failing                     SCA/CIS results per agent and most-failed checks across a group
+  monitor channels|check|run|put|...     Indexer Alerting monitors (dry run before save) and Notifications
+  ism show|check|apply                   retention (Index State Management) with a deletion preview
 
 Dashboard variables: WAZUH_DASHBOARD_URL (e.g. https://wazuh-dashboard.example), WAZUH_DASHBOARD_USER /
 WAZUH_DASHBOARD_PASSWORD (default to the indexer credentials), WAZUH_DASHBOARD_TENANT (optional,
@@ -1144,6 +1146,758 @@ def cmd_dashboard(args):
     die("unknown dashboard action")
 
 
+# -- Indexer Alerting monitors and Notifications channels ---------------------
+# Verified on Wazuh 4.14.10 (OpenSearch 2.19.6): see references/monitors-and-retention.md.
+
+MONITOR_TYPES = {"query_level_monitor": "query_level_trigger", "bucket_level_monitor": "bucket_level_trigger",
+                 "doc_level_monitor": "document_level_trigger"}
+QUERY_LEAVES = ("term", "terms", "range", "match", "match_phrase", "prefix", "wildcard", "regexp")
+UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def indexer_json(method, path, params=None, body=None, ok=(200, 201)):
+    data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
+    s, ctype, d = indexer_request(method, path, params, data)
+    try:
+        obj = json.loads(d) if d else {}
+    except json.JSONDecodeError:
+        obj = {"raw": d.decode(errors="replace")}
+    if s not in ok:
+        reason = obj.get("error", {}).get("reason") if isinstance(obj.get("error"), dict) else obj.get("error")
+        return s, obj, reason or d.decode(errors="replace")[:500]
+    return s, obj, None
+
+
+def read_json_file(path, unwrap=None):
+    try:
+        obj = json.loads(pathlib.Path(path).read_text())
+    except json.JSONDecodeError as e:
+        die(f"{path}: not valid JSON ({e})")
+    if unwrap and isinstance(obj, dict) and unwrap in obj and len(obj) <= 6 and isinstance(obj[unwrap], dict):
+        obj = obj[unwrap]       # accept the GET form ({"_id":..., "monitor": {...}}) as well
+    return obj
+
+
+def duration_seconds(text):
+    m = re.fullmatch(r"\s*(\d+)\s*([smhdw])\s*", str(text or ""))
+    return int(m.group(1)) * UNIT_SECONDS[m.group(2)] if m else None
+
+
+def walk(obj, path=()):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield path + (k,), k, v
+            yield from walk(v, path + (k,))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from walk(v, path + (i,))
+
+
+def query_fields(search):
+    """(fields used by aggregations, fields used by query clauses, range clauses) of a search body."""
+    agg_fields, q_fields, ranges = set(), set(), []
+    for path, k, v in walk(search):
+        in_aggs = any(p in ("aggs", "aggregations") for p in path[:-1])
+        if k == "field" and isinstance(v, str) and in_aggs and "exists" not in path:
+            agg_fields.add(v)
+        elif k in QUERY_LEAVES and isinstance(v, dict) and not in_aggs:
+            for f in v:
+                if f not in ("boost", "_name"):
+                    q_fields.add(f)
+                    if k == "range":
+                        ranges.append((f, v[f]))
+        elif k == "exists" and isinstance(v, dict) and isinstance(v.get("field"), str):
+            q_fields.add(v["field"])
+    return agg_fields, q_fields, ranges
+
+
+def range_window(spec):
+    """Seconds covered by a range like {"gte": "{{period_end}}||-10m"} or {"gte": "now-1h"}."""
+    if not isinstance(spec, dict):
+        return None
+    lo = str(spec.get("gte", spec.get("gt", spec.get("from", ""))))
+    m = re.search(r"(?:now|\}\}\|\|)\s*-\s*(\d+[smhdw])", lo)
+    return duration_seconds(m.group(1)) if m else None
+
+
+def field_caps(indices, fields):
+    s, obj, err = indexer_json("GET", "/" + ",".join(indices) + "/_field_caps",
+                               {"fields": ",".join(sorted(fields)), "ignore_unavailable": "true"})
+    return None if err else obj.get("fields", {})
+
+
+def all_field_names(indices):
+    s, obj, err = indexer_json("GET", "/" + ",".join(indices) + "/_field_caps",
+                               {"fields": "*", "ignore_unavailable": "true"})
+    return sorted(obj.get("fields", {})) if not err else []
+
+
+def check_monitor(mon, online=True, time_field="timestamp"):
+    errors, warns = [], []
+    mtype = mon.get("monitor_type", "query_level_monitor")
+    if mon.get("type") != "monitor":
+        errors.append('"type" must be "monitor"')
+    if mtype not in MONITOR_TYPES:
+        errors.append(f"monitor_type '{mtype}' unknown; use one of {', '.join(MONITOR_TYPES)}")
+        return errors, warns
+    if not mon.get("name"):
+        errors.append("monitor has no name")
+    period = (mon.get("schedule") or {}).get("period") or {}
+    interval = None
+    if period:
+        unit = str(period.get("unit", "")).upper()
+        mult = {"MINUTES": 60, "HOURS": 3600, "DAYS": 86400}.get(unit)
+        interval = int(period.get("interval", 0)) * mult if mult else None
+        if not mult:
+            errors.append(f"schedule.period.unit '{period.get('unit')}' should be MINUTES, HOURS or DAYS")
+    elif not (mon.get("schedule") or {}).get("cron"):
+        errors.append("schedule needs period {interval, unit} or cron")
+    indices, searches = [], []
+    for inp in mon.get("inputs") or []:
+        if "search" in inp:
+            indices += inp["search"].get("indices") or []
+            searches.append(inp["search"].get("query") or {})
+        elif "doc_level_input" in inp:
+            indices += inp["doc_level_input"].get("indices") or []
+    if not indices:
+        errors.append("no input indices")
+    if mtype == "doc_level_monitor" and any("*" in i for i in indices):
+        errors.append("doc-level monitors reject index patterns (wazuh-alerts-* is one). For one notification "
+                      "per alert use the manager's <integration> (level/rule_id/group filters); for counts use a "
+                      "query- or bucket-level monitor")
+    agg_fields, q_fields = set(), set()
+    for q in searches:
+        a, f, ranges = query_fields(q)
+        agg_fields |= a
+        q_fields |= f
+        trange = [r for fld, r in ranges if fld == time_field]
+        if not trange:
+            warns.append(f"the query has no range on {time_field}: every run scans all of {', '.join(indices)}. "
+                         f"Add {{\"range\": {{\"{time_field}\": {{\"gte\": \"{{{{period_end}}}}||-10m\", "
+                         "\"lte\": \"{{period_end}}\", \"format\": \"epoch_millis\"}}}")
+        else:
+            win = range_window(trange[0])
+            if win and interval and win < interval:
+                warns.append(f"time window ({win}s) is shorter than the schedule interval ({interval}s): events "
+                             "between two runs are never counted")
+        top_aggs = q.get("aggregations") or q.get("aggs") or {}
+        for name, body in top_aggs.items():
+            if "composite" in body and mtype == "bucket_level_monitor":
+                warns.append(f"aggregation '{name}' is composite: the monitor pages through it, so "
+                             "ctx.results in message templates ends up with no buckets (no counts in the "
+                             "notification). A terms aggregation keeps them")
+    for t in mon.get("triggers") or []:
+        key, body = next(iter(t.items())) if t else (None, {})
+        if key != MONITOR_TYPES[mtype]:
+            errors.append(f"trigger '{key}' does not fit a {mtype} (use {MONITOR_TYPES[mtype]})")
+            continue
+        tname = body.get("name", "?")
+        if str(body.get("severity", "")) not in ("1", "2", "3", "4", "5"):
+            errors.append(f"trigger '{tname}': severity must be \"1\"..\"5\"")
+        if mtype == "bucket_level_monitor":
+            cond = body.get("condition") or {}
+            pbp = cond.get("parent_bucket_path")
+            names = set()
+            for q in searches:
+                names |= set((q.get("aggregations") or q.get("aggs") or {}))
+            if not pbp:
+                errors.append(f"trigger '{tname}': condition.parent_bucket_path is missing")
+            elif pbp not in names:
+                errors.append(f"trigger '{tname}': parent_bucket_path '{pbp}' is not a top-level aggregation "
+                              f"({', '.join(sorted(names)) or 'none'})")
+        actions = body.get("actions") or []
+        if not actions:
+            warns.append(f"trigger '{tname}' has no actions: alerts are recorded but nobody is notified")
+        for a in actions:
+            tmpl = json.dumps(a.get("message_template", {})) + json.dumps(a.get("subject_template", {}))
+            if "agg_alert_content" in tmpl:
+                warns.append(f"action '{a.get('name')}': agg_alert_content renders empty in templates on this "
+                             "version. Use {{bucket_keys}} inside {{#ctx.newAlerts}}, and counts from "
+                             "ctx.results.0.aggregations.<agg>.buckets")
+            if not a.get("destination_id"):
+                errors.append(f"action '{a.get('name')}' has no destination_id (a Notifications channel id)")
+            if mtype == "query_level_monitor" and not a.get("throttle_enabled"):
+                warns.append(f"action '{a.get('name')}' is not throttled: a query-level monitor notifies on "
+                             "every run while the condition holds")
+    if online and indices:
+        caps = field_caps(indices, agg_fields | q_fields) if (agg_fields | q_fields) else {}
+        if caps is None:
+            errors.append(f"could not read field mappings of {', '.join(indices)} (index missing?)")
+        else:
+            known = None
+            for f in sorted(agg_fields | q_fields):
+                types = caps.get(f)
+                if not types:
+                    known = known if known is not None else all_field_names(indices)
+                    import difflib
+                    hint = difflib.get_close_matches(f, known, 3, 0.6)
+                    if f.endswith(".keyword") and f[:-8] in known:
+                        hint = [f[:-8] + " (Wazuh's template already maps it as keyword: no .keyword subfield)"]
+                    errors.append(f"field '{f}' does not exist in {', '.join(indices)}"
+                                  + (f". Did you mean: {', '.join(hint)}?" if hint else ""))
+                    continue
+                real = {t: v for t, v in types.items() if t not in ("object", "unmapped")}
+                if f in agg_fields and not any(v.get("aggregatable") for v in real.values()):
+                    errors.append(f"field '{f}' is not aggregatable ({'/'.join(real)}); use a keyword field")
+                if len(real) > 1:
+                    bad = {t: v.get("indices", []) for t, v in real.items() if not v.get("aggregatable")}
+                    where = "; ".join(f"{t} in {', '.join(ix[:5])}" for t, ix in bad.items())
+                    warns.append(f"field '{f}' has conflicting mappings ({', '.join(real)}): {where}. Shards of "
+                                 "those indices fail the aggregation and the monitor silently counts less. "
+                                 "Usually a composable index template overriding Wazuh's legacy 'wazuh' template")
+        dests = {a.get("destination_id") for t in mon.get("triggers") or [] for b in t.values()
+                 for a in (b.get("actions") or []) if a.get("destination_id")}
+        if dests:
+            have = {c["config_id"] for c in list_channels()}
+            for d in sorted(dests - have):
+                errors.append(f"destination_id '{d}' is not a Notifications channel (see `monitor channels`)")
+    return errors, warns
+
+
+def list_channels():
+    s, obj, err = indexer_json("GET", "/_plugins/_notifications/configs", {"max_items": "500"})
+    if err:
+        die(f"cannot list Notifications channels: {err}")
+    return obj.get("config_list", [])
+
+
+def list_monitors():
+    s, obj, err = indexer_json("POST", "/_plugins/_alerting/monitors/_search",
+                               body={"size": 1000, "query": {"match_all": {}}}, ok=(200, 404))
+    if err:
+        die(f"cannot list monitors: {err}")
+    return [(h["_id"], h["_source"]) for h in obj.get("hits", {}).get("hits", [])
+            if h.get("_source", {}).get("type") == "monitor"]
+
+
+def find_monitor(ref):
+    """ref = monitor id or exact name -> (id, GET body) or (None, None)."""
+    s, obj, err = indexer_json("GET", f"/_plugins/_alerting/monitors/{urllib.parse.quote(ref, safe='')}", ok=(200,))
+    if not err:
+        return obj["_id"], obj
+    hits = [i for i, m in list_monitors() if m.get("name") == ref]
+    if len(hits) > 1:
+        die(f"{len(hits)} monitors are named '{ref}': use the id ({', '.join(hits)})")
+    if hits:
+        s, obj, err = indexer_json("GET", f"/_plugins/_alerting/monitors/{hits[0]}")
+        return hits[0], obj
+    return None, None
+
+
+def summarize_execution(res):
+    out = {"monitor": res.get("monitor_name"), "error": res.get("error")}
+    if res.get("period_end"):
+        out["period_end"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(res["period_end"] / 1000))
+    inp = res.get("input_results") or {}
+    if inp.get("error"):
+        out["input_error"] = inp["error"]
+    rc = 1 if (out["error"] or inp.get("error")) else 0
+    results = []
+    for r in inp.get("results") or []:
+        item = {}
+        if "hits" in r:
+            item["total_hits"] = total_hits(r)
+        sh = r.get("_shards") or {}
+        if sh.get("failed"):
+            item["shards_failed"] = f"{sh['failed']} of {sh.get('total')}"
+            item["shard_failures"] = sorted({(f.get("reason") or {}).get("reason", "")[:200]
+                                             for f in sh.get("failures", [])})
+            rc = rc or 2
+        aggs = r.get("aggregations") or {}
+        for name, a in aggs.items():
+            b = a.get("buckets") if isinstance(a, dict) else None
+            if isinstance(b, list):
+                item.setdefault("buckets", {})[name] = [{"key": x.get("key"), "count": x.get("doc_count")}
+                                                        for x in b[:20]]
+            elif isinstance(b, dict):
+                item.setdefault("buckets", {})[name] = {k: v.get("doc_count") for k, v in list(b.items())[:20]}
+        if r and not item and "hits" not in r:
+            item = {"result": str(r)[:300]}       # doc-level inputs report matched doc ids per query
+        results.append(item)
+    out["inputs"] = results
+    trig = []
+    for tid, t in (res.get("trigger_results") or {}).items():
+        item = {"name": t.get("name"), "triggered": t.get("triggered"), "error": t.get("error")}
+        if "agg_result_buckets" in t:
+            item["triggered_buckets"] = list(t["agg_result_buckets"])
+            item["triggered"] = bool(t["agg_result_buckets"])
+        if "triggeredDocs" in t:
+            item["triggered_docs"] = len(t["triggeredDocs"])
+            item["triggered"] = bool(t["triggeredDocs"])
+        if t.get("error"):
+            rc = 1
+        acts = []
+        # query-level: {action_id: result}; bucket/doc-level: {bucket_or_doc: {action_id: result}}
+        flat = []
+        for v in (t.get("action_results") or {}).values():
+            if isinstance(v, dict) and ("output" in v or "throttled" in v):
+                flat.append(v)
+            elif isinstance(v, dict):
+                flat += [x for x in v.values() if isinstance(x, dict)]
+        if flat:
+            for a in flat:
+                acts.append({"action": a.get("name"), "subject": (a.get("output") or {}).get("subject"),
+                             "message": (a.get("output") or {}).get("message"), "throttled": a.get("throttled"),
+                             "error": a.get("error")})
+                if a.get("error"):
+                    rc = 1
+        if acts:
+            item["actions_rendered"] = acts
+        trig.append(item)
+    out["triggers"] = trig
+    return out, rc
+
+
+def cmd_monitor(args):
+    a = args.action
+    if a == "channels":
+        rows = [{"id": c["config_id"], "type": c["config"].get("config_type"), "name": c["config"].get("name"),
+                 "enabled": c["config"].get("is_enabled")} for c in list_channels()]
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if a == "test-channel":
+        if not args.target:
+            die("monitor test-channel CHANNEL_ID")
+        s, obj, err = indexer_json("POST", f"/_plugins/_notifications/feature/test/{args.target}")
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+        st = [x.get("delivery_status", {}) for x in obj.get("status_list", [])]
+        return 0 if not err and st and all(str(x.get("status_code")) == "200" for x in st) else 1
+    if a == "list":
+        rows = []
+        for i, m in list_monitors():
+            trig = []
+            for t in m.get("triggers") or []:
+                for body in t.values():
+                    trig.append({"name": body.get("name"), "severity": body.get("severity"),
+                                 "channels": [x.get("destination_id") for x in body.get("actions") or []]})
+            idx = [x for inp in m.get("inputs") or [] for v in inp.values() for x in (v.get("indices") or [])]
+            rows.append({"id": i, "name": m.get("name"), "type": m.get("monitor_type"), "enabled": m.get("enabled"),
+                         "schedule": m.get("schedule"), "indices": idx, "triggers": trig})
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if a == "alerts":
+        params = {"size": str(args.size), "sortString": "start_time", "sortOrder": "desc"}
+        if args.monitor:
+            mid, _ = find_monitor(args.monitor)
+            if not mid:
+                die(f"no monitor '{args.monitor}'")
+            params["monitorId"] = mid
+        if args.state:
+            params["alertState"] = args.state.upper()
+        s, obj, err = indexer_json("GET", "/_plugins/_alerting/monitors/alerts", params)
+        if err:
+            die(err)
+        fmt = lambda t: t and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t / 1000))
+        rows = [{"monitor": x.get("monitor_name"), "trigger": x.get("trigger_name"), "state": x.get("state"),
+                 "severity": x.get("severity"), "bucket_keys": (x.get("agg_alert_content") or {}).get("bucket_keys"),
+                 "start": fmt(x.get("start_time")), "end": fmt(x.get("end_time")),
+                 "last_notified": fmt(x.get("last_notification_time")), "error": x.get("error_message")}
+                for x in obj.get("alerts", [])]
+        print(json.dumps({"total": obj.get("totalAlerts"), "alerts": rows}, indent=2, ensure_ascii=False))
+        return 0
+    if not args.target:
+        die(f"monitor {a} needs a FILE{' or monitor id/name' if a in ('get', 'run') else ''}")
+    if a == "get":
+        mid, obj = find_monitor(args.target)
+        if not mid:
+            die(f"no monitor with id or name '{args.target}'")
+        text = json.dumps(obj["monitor"], indent=2, ensure_ascii=False) + "\n"
+        if args.output:
+            pathlib.Path(args.output).write_text(text)
+            print(f"saved monitor {mid} -> {args.output}", file=sys.stderr)
+        else:
+            sys.stdout.write(text)
+        return 0
+    if a == "run":
+        if os.path.isfile(args.target):
+            mon = read_json_file(args.target, "monitor")
+            s, obj, err = indexer_json("POST", "/_plugins/_alerting/monitors/_execute", {"dryrun": "true"}, mon)
+        else:
+            mid, _ = find_monitor(args.target)
+            if not mid:
+                die(f"'{args.target}' is neither a file nor a monitor id/name")
+            s, obj, err = indexer_json("POST", f"/_plugins/_alerting/monitors/{mid}/_execute", {"dryrun": "true"})
+        if err:
+            die(f"execute failed (HTTP {s}): {err}")
+        out, rc = summarize_execution(obj)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        if rc == 2:
+            print("warning: some shards failed, so counts are low. See shard_failures (usually a field mapped "
+                  "as text in some indices).", file=sys.stderr)
+        print("dry run: nothing was sent and no alert was stored.", file=sys.stderr)
+        return rc
+    mon = read_json_file(args.target, "monitor")
+    if a == "check":
+        errs, warns = check_monitor(mon, online=not args.offline, time_field=args.time_field)
+        for w in warns:
+            print(f"WARN   {w}")
+        for e in errs:
+            print(f"ERROR  {e}")
+        print(f"RESULT: {'FAIL' if errs else 'PASS'} - {len(errs)} error(s), {len(warns)} warning(s)")
+        return 1 if errs else 0
+    if a == "put":
+        mid, old = find_monitor(mon.get("name", ""))
+        if mid and not args.overwrite:
+            die(f"a monitor named '{mon['name']}' already exists ({mid}). Re-run with --overwrite to "
+                "replace it (the current one is backed up first).")
+        if not args.no_check:
+            errs, warns = check_monitor(mon, time_field=args.time_field)
+            for w in warns:
+                print(f"WARN   {w}", file=sys.stderr)
+            if errs:
+                for e in errs:
+                    print(f"ERROR  {e}", file=sys.stderr)
+                die("monitor check failed - nothing saved (fix it, or --no-check)")
+            s, obj, err = indexer_json("POST", "/_plugins/_alerting/monitors/_execute", {"dryrun": "true"}, mon)
+            if err:
+                die(f"dry run failed, nothing saved: {err}")
+            out, rc = summarize_execution(obj)
+            if rc == 1:
+                print(json.dumps(out, indent=2, ensure_ascii=False), file=sys.stderr)
+                die("dry run reported errors - nothing saved")
+            print(f"dry run ok: triggers {[(t['name'], t['triggered']) for t in out['triggers']]}", file=sys.stderr)
+        if mid:
+            bdir = pathlib.Path(args.backup_dir)
+            bdir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", mon["name"])
+            bpath = bdir / f"monitor.{safe}.{time.strftime('%Y%m%d-%H%M%S')}.json"
+            bpath.write_text(json.dumps(old["monitor"], indent=2, ensure_ascii=False))
+            print(f"backup of current monitor -> {bpath}", file=sys.stderr)
+            s, obj, err = indexer_json("PUT", f"/_plugins/_alerting/monitors/{mid}",
+                                       {"if_seq_no": old["_seq_no"], "if_primary_term": old["_primary_term"]}, mon)
+        else:
+            s, obj, err = indexer_json("POST", "/_plugins/_alerting/monitors", None, mon)
+        if err:
+            die(f"saving the monitor failed (HTTP {s}): {err}")
+        print(json.dumps({"id": obj.get("_id"), "name": mon.get("name"), "version": obj.get("_version"),
+                          "enabled": mon.get("enabled")}, indent=2))
+        print("saved. It runs on its schedule; prove it end to end with a synthetic burst, then "
+              "`monitor alerts --monitor <id>` and the channel.", file=sys.stderr)
+        return 0
+    die("unknown monitor action")
+
+
+# -- Index State Management (retention) --------------------------------------
+# A retention policy deletes data: everything here previews before it changes anything.
+
+STATE_INDEX_SAMPLES = ["wazuh-states-vulnerabilities-wazuh.manager", "wazuh-states-inventory-packages-x",
+                       ".kibana_1", ".opendistro_security", ".opendistro-alerting-alerts",
+                       ".opendistro-job-scheduler-lock", ".plugins-ml-config"]
+DAILY_SAMPLES = ["wazuh-alerts-4.x-2026.01.01", "wazuh-archives-4.x-2026.01.01"]
+
+
+def policy_body(obj):
+    return obj.get("policy", obj) if isinstance(obj, dict) else {}
+
+
+def delete_age(pol):
+    """Index age at which the policy reaches a state with a delete action (None if never)."""
+    states = {s.get("name"): s for s in pol.get("states") or []}
+    deleting = {n for n, s in states.items() if any("delete" in a for a in s.get("actions") or [])}
+    best = None
+    for s in states.values():
+        for t in s.get("transitions") or []:
+            if t.get("state_name") in deleting:
+                cond = t.get("conditions") or {}
+                if not cond:
+                    return 0          # transition without conditions: delete as soon as it is reached
+                age = duration_seconds(cond.get("min_index_age"))
+                if age is None:
+                    continue          # other condition (doc count, size, cron) or a bad duration
+                best = age if best is None else min(best, age)
+    if pol.get("default_state") in deleting:
+        return 0
+    return best
+
+
+def human_age(sec):
+    if sec is None:
+        return None
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if sec >= n:
+            return f"{sec / n:.1f}{unit}".replace(".0", "")
+    return f"{int(sec)}s"
+
+
+def matches_any(name, patterns):
+    import fnmatch
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+
+def index_inventory(pattern):
+    s, obj, err = indexer_json("GET", f"/_cat/indices/{pattern}",
+                               {"format": "json", "bytes": "b", "h": "index,creation.date,store.size,docs.count,health",
+                                "expand_wildcards": "open"})
+    if err:
+        return []
+    now = time.time()
+    rows = []
+    for r in obj if isinstance(obj, list) else []:
+        cd = int(r.get("creation.date") or 0) / 1000
+        rows.append({"index": r["index"], "age_s": now - cd if cd else None, "bytes": int(r.get("store.size") or 0),
+                     "docs": int(r.get("docs.count") or 0)})
+    return sorted(rows, key=lambda r: r["index"])
+
+
+def ism_explain(pattern):
+    s, obj, err = indexer_json("GET", f"/_plugins/_ism/explain/{pattern}", ok=(200, 404))
+    out = {k: v for k, v in (obj or {}).items() if isinstance(v, dict)} if not err else {}
+    for v in out.values():      # policy_id only appears once ISM has initialized the index
+        v["policy_id"] = v.get("policy_id") or v.get("index.plugins.index_state_management.policy_id")
+    return out
+
+
+def list_policies():
+    s, obj, err = indexer_json("GET", "/_plugins/_ism/policies", {"size": "1000"}, ok=(200, 404))
+    if err:
+        die(f"cannot list ISM policies: {err}")
+    return [p for p in obj.get("policies", [])]
+
+
+def check_policy(pol, pid, online=True):
+    errors, warns = [], []
+    states = pol.get("states") or []
+    names = [s.get("name") for s in states]
+    if not states:
+        errors.append("policy has no states")
+    if len(set(names)) != len(names):
+        errors.append("duplicate state names")
+    if pol.get("default_state") not in names:
+        errors.append(f"default_state '{pol.get('default_state')}' is not one of the states {names}")
+    reach, todo = set(), [pol.get("default_state")]
+    while todo:
+        n = todo.pop()
+        if n in reach or n not in names:
+            continue
+        reach.add(n)
+        for s in states:
+            if s.get("name") == n:
+                for t in s.get("transitions") or []:
+                    if t.get("state_name") not in names:
+                        errors.append(f"state '{n}' transitions to unknown state '{t.get('state_name')}'")
+                    todo.append(t.get("state_name"))
+                    cond = t.get("conditions") or {}
+                    for k in ("min_index_age", "min_rollover_age"):
+                        if k in cond and duration_seconds(cond[k]) is None:
+                            errors.append(f"state '{n}': {k} '{cond[k]}' is not a duration like 90d, 12h")
+    for n in names:
+        if n not in reach:
+            warns.append(f"state '{n}' is unreachable from default_state")
+    patterns = [p for t in pol.get("ism_template") or [] for p in (t.get("index_patterns") or [])]
+    age = delete_age(pol)
+    uses_rollover = any("rollover" in a for s in states for a in s.get("actions") or [])
+    if uses_rollover and any(matches_any(x, patterns) for x in DAILY_SAMPLES):
+        errors.append("rollover on wazuh-alerts/archives: Wazuh writes daily indices with no rollover alias, so "
+                      "the action fails on every index. Age them out with min_index_age instead")
+    if age is not None:
+        bad = [x for x in STATE_INDEX_SAMPLES if matches_any(x, patterns)]
+        if bad:
+            errors.append(f"ism_template {patterns} would also delete indices such as {', '.join(bad)} "
+                          "(inventory/vulnerability state or system indices). Use wazuh-alerts-4.x-* and "
+                          "wazuh-archives-4.x-* explicitly")
+        if age < 86400:
+            warns.append(f"deletes indices younger than a day ({human_age(age)})")
+    if not patterns:
+        warns.append("no ism_template: the policy applies only to indices you attach explicitly")
+    priorities = [t.get("priority", 0) for t in pol.get("ism_template") or []]
+    if online:
+        for other in list_policies():
+            if other.get("_id") == pid:
+                continue
+            op = other.get("policy", {})
+            for t in op.get("ism_template") or []:
+                for p in t.get("index_patterns") or []:
+                    for mine in pol.get("ism_template") or []:
+                        shared = [x for x in DAILY_SAMPLES + STATE_INDEX_SAMPLES
+                                  if matches_any(x, [p]) and matches_any(x, mine.get("index_patterns") or [])]
+                        if not shared and not set(mine.get("index_patterns") or []) & {p}:
+                            continue
+                        if t.get("priority", 0) == mine.get("priority", 0):
+                            errors.append(f"policy '{other['_id']}' has an overlapping ism_template ({p}) with the "
+                                          f"same priority {t.get('priority', 0)}: the API refuses it. Pick a "
+                                          "different priority")
+                        elif t.get("priority", 0) > mine.get("priority", 0):
+                            warns.append(f"policy '{other['_id']}' ({p}, priority {t.get('priority', 0)}) "
+                                         "wins over this one for new indices matching both")
+        for p in patterns:
+            if not index_inventory(p):
+                warns.append(f"pattern '{p}' matches no index right now "
+                             + ("(normal while archives indexing is off)" if "archives" in p else "(typo?)"))
+    return errors, warns, patterns, age, priorities
+
+
+def ism_preview(pid, patterns, age):
+    """Which existing indices match, who manages them, and which a delete age would remove at once."""
+    rows, managed = [], {}
+    for p in patterns:
+        rows += index_inventory(p)
+        managed.update(ism_explain(p))
+    seen, out = set(), {"matching": 0, "managed_by_this": [], "managed_by_other": {}, "unmanaged": [],
+                        "would_delete_now_if_attached": []}
+    for r in rows:
+        if r["index"] in seen:
+            continue
+        seen.add(r["index"])
+        out["matching"] += 1
+        pol = (managed.get(r["index"]) or {}).get("policy_id")
+        if pol == pid:
+            out["managed_by_this"].append(r["index"])
+        elif pol:
+            out["managed_by_other"].setdefault(pol, []).append(r["index"])
+        else:
+            out["unmanaged"].append(r["index"])
+            if age is not None and r["age_s"] is not None and r["age_s"] >= age:
+                out["would_delete_now_if_attached"].append(
+                    {"index": r["index"], "age": human_age(r["age_s"]), "size_mb": round(r["bytes"] / 1e6, 1)})
+    return out
+
+
+def cmd_ism(args):
+    a = args.action
+    if a == "show":
+        pols = list_policies()
+        prow = []
+        for p in pols:
+            b = p.get("policy", {})
+            prow.append({"id": p.get("_id"), "description": b.get("description"),
+                         "ism_template": [{"patterns": t.get("index_patterns"), "priority": t.get("priority")}
+                                          for t in b.get("ism_template") or []],
+                         "states": [s.get("name") for s in b.get("states") or []],
+                         "deletes_at_age": human_age(delete_age(b))})
+        inv = index_inventory(args.index)
+        exp = ism_explain(args.index)
+        fams = {}
+        problems = []
+        for r in inv:
+            fam = ("wazuh-states-*" if r["index"].startswith("wazuh-states-")
+                   else re.sub(r"\d{4}\.\d{2}(\.\d{2}|\.\d+w)?$|\d{4}\.\d+w$", "*", r["index"]))
+            e = exp.get(r["index"]) or {}
+            f = fams.setdefault(fam, {"family": fam, "indices": 0, "size_gb": 0.0, "docs": 0,
+                                      "oldest_age": None, "managed": 0, "policies": set()})
+            f["indices"] += 1
+            f["size_gb"] += r["bytes"] / 1e9
+            f["docs"] += r["docs"]
+            if r["age_s"] is not None:
+                f["oldest_age"] = max(f["oldest_age"] or 0, r["age_s"])
+            if e.get("policy_id"):
+                f["managed"] += 1
+                f["policies"].add(e["policy_id"])
+            failed = (e.get("action") or {}).get("failed") or (e.get("retry_info") or {}).get("failed")
+            msg = str((e.get("info") or {}).get("message", ""))
+            if failed or re.search(r"(?i)missing|fail|error|exception|not allowed|denied", msg):
+                problems.append({"index": r["index"], "policy": e.get("policy_id"),
+                                 "state": (e.get("state") or {}).get("name"),
+                                 "action": (e.get("action") or {}).get("name"), "info": e.get("info")})
+        frows = [{**f, "size_gb": round(f["size_gb"], 2), "oldest_age": human_age(f["oldest_age"]),
+                  "unmanaged": f["indices"] - f["managed"], "policies": sorted(f["policies"])}
+                 for f in fams.values()]
+        print(json.dumps({"policies": prow, "families": frows, "failed": problems}, indent=2, ensure_ascii=False))
+        if problems:
+            print(f"warning: {len(problems)} index(es) have a failed ISM action (see 'failed'). ISM retries; "
+                  "a failed delete means the data is NOT being removed.", file=sys.stderr)
+        return 2 if problems else 0
+    if not args.file:
+        die(f"ism {a} needs a policy FILE")
+    obj = read_json_file(args.file)
+    pol = policy_body(obj)
+    pid = args.id or pol.get("policy_id") or pathlib.Path(args.file).stem
+    pol = {k: v for k, v in pol.items() if k not in ("policy_id", "last_updated_time", "schema_version")}
+    errs, warns, patterns, age, _ = check_policy(pol, pid, online=not getattr(args, "offline", False))
+    for w in warns:
+        print(f"WARN   {w}", file=sys.stderr if a == "apply" else sys.stdout)
+    for e in errs:
+        print(f"ERROR  {e}", file=sys.stderr if a == "apply" else sys.stdout)
+    online = not getattr(args, "offline", False)
+    preview = ism_preview(pid, patterns, age) if online and patterns else None
+    if a == "check":
+        if preview is not None:
+            print(json.dumps({"policy_id": pid, "deletes_at_age": human_age(age), "existing": preview},
+                             indent=2, ensure_ascii=False))
+            print("note: ism_template only adopts indices created AFTER the policy is saved. Existing ones stay "
+                  "unmanaged unless attached (`ism apply --attach-existing`). ISM measures age from the index "
+                  "creation date in this cluster, not from the date in its name.")
+        print(f"RESULT: {'FAIL' if errs else 'PASS'} - {len(errs)} error(s), {len(warns)} warning(s)")
+        return 1 if errs else 0
+    # apply
+    if errs:
+        die("policy check failed - nothing changed")
+    s, cur, err = indexer_json("GET", f"/_plugins/_ism/policies/{pid}", ok=(200,))
+    exists = not err
+    if exists and not args.overwrite:
+        die(f"policy '{pid}' already exists. Re-run with --overwrite to update it (backed up first).")
+    deleting = preview["would_delete_now_if_attached"] if preview else []
+    if args.attach_existing and deleting and not args.yes:
+        print(json.dumps(deleting, indent=2), file=sys.stderr)
+        die(f"--attach-existing would delete {len(deleting)} existing index(es) within minutes (listed above, "
+            "older than the policy's delete age). Confirm with the user, then add --yes.")
+    def norm(pb):   # the server adds default retry blocks and last_updated_time
+        pb = json.loads(json.dumps({k: pb.get(k) for k in ("description", "default_state", "states", "ism_template")}))
+        for st in pb.get("states") or []:
+            for act in st.get("actions") or []:
+                if act.get("retry") == {"count": 3, "backoff": "exponential", "delay": "1m"}:
+                    act.pop("retry")
+        for t in pb.get("ism_template") or []:
+            t.pop("last_updated_time", None)
+        return json.dumps(pb, sort_keys=True)
+    same = exists and norm(cur.get("policy") or {}) == norm(pol)
+    if same:
+        print(f"policy '{pid}' is unchanged on the server; not saving a new version.", file=sys.stderr)
+        res = {"_seq_no": cur.get("_seq_no")}
+    elif exists:
+        bdir = pathlib.Path(args.backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        bpath = bdir / f"ism-policy.{pid}.{time.strftime('%Y%m%d-%H%M%S')}.json"
+        bpath.write_text(json.dumps(cur.get("policy"), indent=2, ensure_ascii=False))
+        print(f"backup of current policy -> {bpath}", file=sys.stderr)
+        s, res, err = indexer_json("PUT", f"/_plugins/_ism/policies/{pid}",
+                                   {"if_seq_no": cur["_seq_no"], "if_primary_term": cur["_primary_term"]},
+                                   {"policy": pol})
+    else:
+        s, res, err = indexer_json("PUT", f"/_plugins/_ism/policies/{pid}", None, {"policy": pol})
+    if not same and err:
+        die(f"saving policy '{pid}' failed (HTTP {s}): {err}")
+    report = {"policy_id": pid, "seq_no": res.get("_seq_no"), "deletes_at_age": human_age(age),
+              "created": not exists}
+    if preview:
+        report["existing_matching"] = preview["matching"]
+        report["unmanaged_left"] = len(preview["unmanaged"])
+
+    def batch_post(path, names, body):
+        done, failed = 0, []
+        for i in range(0, len(names), 50):
+            s, r, e = indexer_json("POST", path + ",".join(names[i:i + 50]), None, body)
+            if e:
+                failed.append(e)
+            else:
+                done += r.get("updated_indices", 0)
+                failed += [f.get("index_name") for f in r.get("failed_indices", [])]
+        return done, failed
+
+    if exists and not same and preview and preview["managed_by_this"]:
+        if args.update_managed:
+            n, failed = batch_post("/_plugins/_ism/change_policy/", preview["managed_by_this"], {"policy_id": pid})
+            report["switched_to_new_version"] = n
+            report["switch_failed"] = failed
+        else:
+            report["still_on_old_version"] = len(preview["managed_by_this"])
+            print(f"note: {len(preview['managed_by_this'])} index(es) already managed by '{pid}' keep running the "
+                  "OLD version of the policy. Re-run with --update-managed to switch them "
+                  "(change_policy).", file=sys.stderr)
+    if args.attach_existing and preview and preview["unmanaged"]:
+        n, failed = batch_post("/_plugins/_ism/add/", preview["unmanaged"], {"policy_id": pid})
+        report["attached"] = n
+        report["attach_failed"] = failed
+        report["unmanaged_left"] = len(preview["unmanaged"]) - n
+        if deleting:
+            report["deleting_soon"] = [d["index"] for d in deleting]
+    elif preview and preview["unmanaged"]:
+        print(f"note: {len(preview['unmanaged'])} existing index(es) match but stay unmanaged (ism_template only "
+              "adopts new indices). Use --attach-existing to manage them too.", file=sys.stderr)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print("check progress with `ism show` (ISM runs every few minutes; info.message per index).", file=sys.stderr)
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1270,6 +2024,52 @@ def main():
     sp.add_argument("--policy", help="policy id filter, e.g. cis_ubuntu22-04")
     sp.add_argument("--size", type=int, default=10, help="failing: how many checks to show")
     sp.set_defaults(fn=cmd_sca)
+
+    sp = sub.add_parser("monitor", help="Indexer Alerting monitors and Notifications channels",
+                        description="Examples:\n"
+                        "  monitor channels                       # Notifications channels (destination ids)\n"
+                        "  monitor test-channel CHANNEL_ID        # send a test message\n"
+                        "  monitor list                           # saved monitors\n"
+                        "  monitor check m.json                   # lint + field/mapping/channel checks\n"
+                        "  monitor run m.json                     # dry run: triggers + rendered messages, sends nothing\n"
+                        "  monitor put m.json [--overwrite]       # check, dry run, save (backs up the old one)\n"
+                        "  monitor get NAME|ID -o m.json          # download for editing\n"
+                        "  monitor alerts [--monitor NAME|ID] [--state ACTIVE]",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("action", choices=["channels", "test-channel", "list", "check", "run", "put", "get", "alerts"])
+    sp.add_argument("target", nargs="?", help="monitor JSON file, monitor id/name, or channel id")
+    sp.add_argument("-o", "--output")
+    sp.add_argument("--overwrite", action="store_true", help="put: replace the monitor with the same name")
+    sp.add_argument("--no-check", action="store_true", help="put: skip check and dry run")
+    sp.add_argument("--offline", action="store_true", help="check: skip the indexer (fields, channels)")
+    sp.add_argument("--time-field", default="timestamp", help="4.x: timestamp · 5.x: @timestamp")
+    sp.add_argument("--monitor", help="alerts: only this monitor (id or name)")
+    sp.add_argument("--state", help="alerts: ACTIVE, ACKNOWLEDGED, COMPLETED, ERROR")
+    sp.add_argument("--size", type=int, default=50)
+    sp.add_argument("--backup-dir", default="wazuh-backups")
+    sp.set_defaults(fn=cmd_monitor)
+
+    sp = sub.add_parser("ism", help="Index State Management: retention policies (show / check / apply)",
+                        description="Examples:\n"
+                        "  ism show                               # policies, index families, sizes, ages, failures\n"
+                        "  ism check retention.json               # lint + which existing indices match / would go\n"
+                        "  ism apply retention.json --id wazuh-alerts-retention\n"
+                        "  ism apply retention.json --overwrite --update-managed --attach-existing [--yes]",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("action", choices=["show", "check", "apply"])
+    sp.add_argument("file", nargs="?", help="policy JSON ({\"policy\": {...}} or the policy itself)")
+    sp.add_argument("--id", help="policy id (default: policy_id in the file, else the file name)")
+    sp.add_argument("--index", default="wazuh-*", help="show: index pattern to inventory (default wazuh-*)")
+    sp.add_argument("--offline", action="store_true", help="check: lint only")
+    sp.add_argument("--overwrite", action="store_true", help="apply: update an existing policy (backed up first)")
+    sp.add_argument("--update-managed", action="store_true",
+                    help="apply: move indices already on this policy to the new version (change_policy)")
+    sp.add_argument("--attach-existing", action="store_true",
+                    help="apply: also attach existing unmanaged indices that match the ism_template")
+    sp.add_argument("--yes", action="store_true",
+                    help="apply: confirm attaching when that deletes existing indices right away")
+    sp.add_argument("--backup-dir", default="wazuh-backups")
+    sp.set_defaults(fn=cmd_ism)
 
     args = p.parse_args()
     if args.cmd == "alerts" and args.action == "top" and not args.field:
