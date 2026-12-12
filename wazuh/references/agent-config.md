@@ -22,7 +22,11 @@
 - An agent in several groups gets the files merged in the order the groups were assigned; later
   groups override earlier ones. Check an agent's groups with `get /agents -p agents_list=ID -p select=group`.
 - Sync status: `agentconf status GROUP` (`group_config_status: synced | not synced`). Agents that
-  are disconnected stay "not synced" until they come back.
+  are disconnected stay "not synced" until they come back. `synced` only means the agent received the
+  file: an agent that rejects it logs `(1207) ... remote configuration ... is corrupted` and doesn't
+  restart, and the API still says `synced` (tested on 4.14.10).
+- Enrollment settings (`<client><enrollment>`, `<agent_name>`) can't be set here: the API rejects them.
+  They go in each agent's own `ossec.conf`. See `enrollment-and-upgrades.md`.
 - Windows and Linux agents can share a group. Use `os` filters (§3) so Linux paths don't end
   up on Windows.
 

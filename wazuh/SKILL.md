@@ -1,12 +1,12 @@
 ---
 name: wazuh
-description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (list, disconnected/outdated, restart, upgrade, groups, removal), manager/cluster health, logs and config, centralized agent.conf (FIM/syscheck, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML or 5.x YAML/Sigma) with logtest and upload, alert investigation in the Wazuh indexer (noisiest rules, top IPs, timelines), noise tuning, dashboards and visualizations, active response (IP blocking, firewall-drop, allowlist, timeouts), indexer Alerting monitors and notifications (Slack, Teams, email, webhook), index retention with ISM (full disk, old alerts), and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (list, disconnected/outdated, restart, upgrade, groups, removal, enrollment, duplicate agents after a manager upgrade), manager/cluster health, logs and config, centralized agent.conf (FIM/syscheck, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML or 5.x YAML/Sigma) with logtest and upload, alert investigation in the Wazuh indexer (noisiest rules, top IPs, timelines), noise tuning, dashboards and visualizations, active response (IP blocking, firewall-drop, allowlist, timeouts), indexer Alerting monitors and notifications (Slack, Teams, email, webhook), index retention with ISM (full disk, old alerts), and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
 license: MIT
 ---
 
 # Wazuh
 
-This skill covers seven jobs:
+This skill covers eight jobs:
 1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
 2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
    real engine, deploy them, and confirm they fire.
@@ -17,6 +17,8 @@ This skill covers seven jobs:
 6. **Indexer monitors and retention**: Alerting monitors that notify a channel, and ISM policies that
    delete old indices.
 7. **Active response**: automatic and manual responses (IP blocks) on agents.
+8. **Enrollment and manager upgrades**: why agents re-enroll as duplicates, preventing it, recovering
+   the original IDs.
 
 Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
 backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
@@ -57,12 +59,12 @@ Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysi
 and while it's down, nothing is detected. So:
 
 - **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
-  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`): run them
-  freely.
+  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`,
+  `enrollment check/duplicates/log`): run them freely.
   `monitor run` is a dry run and sends nothing.
 - **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
   group moves, active response, dashboard import, `monitor put`, `monitor test-channel`, creating a
-  channel, `ism apply`, `ar run`, any `ossec.conf` upload): first tell the user exactly what will change
+  channel, `ism apply`, `ar run`, any `ossec.conf` upload, writing an agent's `client.keys`): first tell the user exactly what will change
   and on which agents, files or objects, and wait for an OK. When the user's request already gives
   the go-ahead for a well-defined change ("delete them", "restart those"), that counts as the OK,
   but still preview the exact set first and stop if it differs from what they described.
@@ -201,6 +203,8 @@ Output conventions:
   "disconnected for more than 30 days" is `status=disconnected&older_than=30d`. Without `status`,
   long-registered never_connected agents are deleted too. Agents filtered out come back in
   `failed_items` (code 1731), which is expected; report it rather than retrying.
+- Before a manager restart or upgrade, run `enrollment check`. Agents whose hostname differs from
+  their registered name can re-enroll as duplicates (Workflow I).
 - Restarts only reach **active** agents. Disconnected ones fail with code 1707, which is
   expected, so list them separately in the report.
 - For alert questions ("what fired last night", "top attacking IPs"), use `indexer` searches or
@@ -331,6 +335,31 @@ trigger locks out users, admins or the manager.
 7. Tell the user that agent restarts (including `agent.conf` pushes and upgrades) lift every active
    block.
 
+## Workflow I: enrollment, duplicate agents and manager upgrades
+
+Read `references/enrollment-and-upgrades.md`. An agent with a valid key falls back to enrolling
+(port 1515) after about 50 s without remoted (1514). If its registered name differs from its hostname
+and it has no `<agent_name>`, it becomes a new agent with a new ID.
+1. Diagnose with read-only calls:
+   - `enrollment log --since 24h`: authd decisions, bursts, and when authd and remoted started.
+   - `enrollment duplicates`: entries that look like the same host.
+   - `enrollment check`: which active agents would enroll under another name.
+   Present any explanation of why it happened as a hypothesis until it has been reproduced.
+2. Syntax: `<enrollment>` (with `<agent_name>`) goes inside `<client>`, in the **agent's own
+   `ossec.conf`**. It is rejected in `agent.conf`. No `<enrollment>` block means enabled, and no
+   `<agent_name>` means the OS hostname.
+3. Recover (a change, per host):
+   - Stop the agent.
+   - Pipe the original line into it: `enrollment key-line --agent OLD_ID | ssh HOST 'sudo sh -c "cat > /var/ossec/etc/client.keys"'`.
+     Never print a key.
+   - Start the agent and check the old ID is active.
+   - Only then delete the duplicate ID.
+4. Prevent it: an explicit `<agent_name>` equal to the registered name, password enrollment, or
+   enrollment disabled on registered agents (§5 has the trade-offs). Keep authd's
+   `<force><key_mismatch>` at yes: with no, authd deletes agents and gives their names new IDs.
+5. Before a manager upgrade or restart, follow §8: check, back up `client.keys`, keep the window
+   between authd and remoted short, then check `enrollment log` afterwards.
+
 ## When things fail
 
 - `authentication failed (HTTP 401)`: wrong credentials, or the user has no API RBAC permission.
@@ -338,6 +367,8 @@ trigger locks out users, admins or the manager.
   indexer): the indexer user lacks a role, such as `alerting_read_access` or `alerting_full_access`,
   `notifications_read_access` or `notifications_full_access`, or `index_management_full_access`.
   Ask the admin to map one. Don't switch to other credentials yourself.
+- More agents than before after a manager restart or upgrade, or agents registered under their
+  hostnames: spurious re-enrollment. Go to Workflow I.
 - `cannot reach`: wrong URL or port, a firewall, or the API is bound to localhost only (`api.yaml`
   `host`).
 - HTTP 404 on an endpoint listed in the reference: older or newer version. Check `info` and tell the

@@ -38,7 +38,8 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 | Agent config (live) | `GET /agents/{id}/config/{component}/{configuration}` e.g. `logcollector/localfile`, `syscheck/syscheck` |
 | Restart | `PUT /agents/restart?agents_list=001,002` · `PUT /agents/{id}/restart` · `PUT /agents/group/{group}/restart` · `PUT /agents/node/{node}/restart` |
 | Upgrade | `PUT /agents/upgrade?agents_list=...` (`upgrade_version`, `force`, `use_http`, `wpk_repo`) → poll `GET /agents/upgrade_result?agents_list=...` |
-| Add (get key) | `POST /agents` `{"name": "web01", "ip": "any"}` → `GET /agents/{id}/key` |
+| Add (get key) | `POST /agents` `{"name": "web01", "ip": "any"}` → `GET /agents/{id}/key` (base64 of the agent's `client.keys` line: a secret, never print it; `enrollment key-line` pipes it) |
+| Enrollment | Agent side, effective: `GET /agents/{id}/config/agent/client` (`enrollment`, `server[].max_retries`/`retry_interval`; active agents only) · authd, effective with defaults: `GET /manager/configuration/auth/auth` (`force.*`) · duplicates and authd decisions: `enrollment duplicates` / `enrollment log` |
 | Delete | `DELETE /agents?agents_list=001,002&status=all&older_than=0s` (both `status` and `older_than` filter which listed agents really get removed; `older_than` defaults to 7d!) · add `purge=true` to also remove the key from client.keys |
 | Syscollector inventory | `GET /syscollector/{id}/os\|hardware\|packages\|processes\|ports\|netaddr\|hotfixes` |
 | FIM / SCA / rootcheck | `GET /syscheck/{id}` · `GET /sca/{id}` · `GET /sca/{id}/checks/{policy_id}` · `PUT /syscheck?agents_list=` (run scan) |
@@ -68,7 +69,7 @@ Wrapper: `wazuh_api.py put /groups/G/configuration --data-file agent.conf --cont
 |---|---|
 | Version, install path, type | `GET /` · `GET /manager/info` |
 | Daemon status | `GET /manager/status` |
-| Logs | `GET /manager/logs?level=error&limit=50&search=...` · `GET /manager/logs/summary` |
+| Logs | `GET /manager/logs?level=error&limit=50&search=...` (`tag=wazuh-authd` etc.; `limit` max 500, page with `offset`; current `ossec.log` only) · `GET /manager/logs/summary` |
 | ossec.conf (parsed / raw) | `GET /manager/configuration?section=ruleset` · `GET /manager/configuration?raw=true` |
 | Replace ossec.conf | `PUT /manager/configuration` (octet-stream, whole file: download first, back up) |
 | **Validate config** | `GET /manager/configuration/validation` (always run before a restart) |

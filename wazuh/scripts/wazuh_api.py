@@ -32,6 +32,7 @@ Sub-commands (run with -h for details):
   sca scores|failing                     SCA/CIS results per agent and most-failed checks across a group
   monitor channels|check|run|put|...     Indexer Alerting monitors (dry run before save) and Notifications
   ism show|check|apply                   retention (Index State Management) with a deletion preview
+  enrollment check|duplicates|log|key-line  re-enrollment risk, duplicate agents, authd decisions, key restore
   ar list|check|run|history              active response: config lint with impact preview, manual run, history
 
 Dashboard variables: WAZUH_DASHBOARD_URL (e.g. https://wazuh-dashboard.example), WAZUH_DASHBOARD_USER /
@@ -882,6 +883,10 @@ def check_agentconf(text):
                             re.compile(ig.text or "")
                         except re.error as e:
                             warnings.append(f"{where} syscheck ignore regex '{ig.text}': {e}")
+            if sec.tag == "client" and sec.find("enrollment") is not None:
+                errors.append(f"{where} <client><enrollment>: not allowed in agent.conf (the API rejects it; an agent "
+                              "given it logs 'remote configuration is corrupted'). Set <agent_name> and other "
+                              "enrollment options in the agent's own ossec.conf")
             if sec.tag == "localfile":
                 if sec.find("location") is None and sec.find("command") is None:
                     errors.append(f"{where} <localfile> needs <location> (or <command>)")
@@ -913,7 +918,11 @@ def cmd_agentconf(args):
         return 0
     if args.action == "status":
         s, ctype, d = api.request("GET", "/agents", {"group": group, "select": "id,name,status,group_config_status"})
-        return emit(s, ctype, d)
+        rc = emit(s, ctype, d)
+        print("note: 'synced' means the agent received the file, not that it accepted it. An agent that rejects "
+              "it does not restart and logs '(1207) ... remote configuration ... is corrupted' in its "
+              "ossec.log.", file=sys.stderr)
+        return rc
     # put
     if not args.file:
         die("agentconf put GROUP FILE")
@@ -2175,6 +2184,249 @@ def cmd_ar(args):
     die("unknown ar action")
 
 
+# ---------------------------------------------------------------------------
+# Enrollment: spurious re-enrollment, duplicates, authd decisions
+# ---------------------------------------------------------------------------
+
+AGENT_FIELDS = "id,name,status,ip,registerIP,dateAdd,lastKeepAlive,disconnection_time,os.uname,os.name,version,node_name"
+
+
+def all_agents(api, fields=AGENT_FIELDS):
+    out, offset = [], 0
+    while True:
+        s, obj = api_json(api, "GET", "/agents", {"select": fields, "limit": "500", "offset": str(offset)})
+        if s != 200:
+            die(f"cannot list agents (HTTP {s})")
+        items = obj.get("data", {}).get("affected_items", [])
+        out += [a for a in items if a.get("id") != "000"]
+        offset += len(items)
+        if not items or offset >= obj.get("data", {}).get("total_affected_items", 0):
+            return out
+
+
+def agent_hostname(a):
+    """OS hostname as the agent reported it (second field of os.uname), lower case."""
+    parts = ((a.get("os") or {}).get("uname") or "").split("|")
+    return parts[1].strip().lower() if len(parts) > 1 else ""
+
+
+def short_host(h):
+    return h.split(".")[0] if h and not re.fullmatch(r"[\d.]+", h) else h
+
+
+def find_duplicates(agents):
+    """Groups of agents that look like the same host: same OS hostname, or one's name is another's hostname."""
+    parent = {a["id"]: a["id"] for a in agents}
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    by_key = {}
+    for a in agents:
+        keys = {("host", short_host(agent_hostname(a)))} if agent_hostname(a) else set()
+        keys.add(("host", short_host(a["name"].lower())))
+        for k in keys:
+            by_key.setdefault(k, []).append(a["id"])
+    for ids in by_key.values():
+        for x in ids[1:]:
+            parent[root(x)] = root(ids[0])
+    groups = {}
+    for a in agents:
+        groups.setdefault(root(a["id"]), []).append(a)
+    out = []
+    for g in groups.values():
+        if len(g) < 2:
+            continue
+        g.sort(key=lambda a: (a.get("dateAdd") or "", a["id"]))
+        orig = g[0]
+        rows = []
+        for a in g:
+            rows.append({"id": a["id"], "name": a["name"], "status": a.get("status"),
+                         "os_hostname": agent_hostname(a), "ip": a.get("ip"), "registered": a.get("dateAdd"),
+                         "last_keepalive": a.get("lastKeepAlive"),
+                         "role": "oldest (likely the original)" if a is orig else
+                         ("named after the hostname, registered later (likely spurious)"
+                          if a["name"].lower() in (agent_hostname(a), short_host(agent_hostname(a)))
+                          and a["name"] != orig["name"] else "registered later")})
+        out.append(rows)
+    return out
+
+
+def client_config(api, agent_id):
+    s, obj = api_json(api, "GET", f"/agents/{agent_id}/config/agent/client")
+    if s != 200:
+        return None, (obj.get("detail") or obj.get("title") or f"HTTP {s}")
+    return obj.get("data", {}).get("client", {}), None
+
+
+AUTHD_PATTERNS = [
+    ("request", re.compile(r"Received request for a new agent \((?P<name>[^)]*)\) from: (?P<ip>\S+)")),
+    ("accepted", re.compile(r"Agent key generated for '(?P<name>[^']*)'")),
+    ("replaced", re.compile(r"Duplicate (?:name|IP)[^.]*\. Removing old agent '(?P<name>[^']*)' \(id '(?P<id>\d+)'\)")),
+    ("rejected", re.compile(r"Duplicate (?P<what>name|IP) '(?P<name>[^']*)', rejecting enrollment\. ?(?P<why>.*)")),
+    ("authd_start", re.compile(r"Accepting connections on port")),
+]
+
+
+def manager_logs(api, tag, limit=2000):
+    """Newest-first lines of the manager's ossec.log for one daemon (the API serves at most 500 per call)."""
+    out = []
+    while len(out) < limit:
+        s, obj = api_json(api, "GET", "/manager/logs", {"tag": tag, "limit": str(min(500, limit - len(out))),
+                                                         "offset": str(len(out)), "sort": "-timestamp"})
+        if s != 200:
+            return None if not out else out
+        items = obj.get("data", {}).get("affected_items", [])
+        out += items
+        if not items or len(out) >= obj.get("data", {}).get("total_affected_items", 0):
+            break
+    return out
+
+
+def authd_force(api):
+    """authd's effective <force> settings (defaults included), or None."""
+    s, obj = api_json(api, "GET", "/manager/configuration/auth/auth")
+    if s != 200:
+        return None
+    items = obj.get("data", {}).get("affected_items") or [{}]
+    return (items[0].get("auth") or {}).get("force")
+
+
+def cmd_enrollment(args):
+    api = WazuhAPI()
+    a = args.action
+    if a == "duplicates":
+        groups = find_duplicates(all_agents(api))
+        print(json.dumps({"groups": groups}, indent=2, ensure_ascii=False))
+        if groups:
+            print(f"{len(groups)} host(s) with more than one agent entry. Before deleting anything, check which "
+                  "entry the host's own client.keys uses (first two fields only, never print the key): "
+                  "the other entry is the one that is no longer in use. To go back to the original ID, restore "
+                  "its key line on the host (see references/enrollment-and-upgrades.md), then delete the new ID.",
+                  file=sys.stderr)
+        else:
+            print("no duplicates found (same OS hostname, or a name equal to another agent's hostname).",
+                  file=sys.stderr)
+        return 1 if groups else 0
+
+    if a == "check":
+        agents = [x for x in all_agents(api) if not args.agent or x["id"] in args.agent.split(",")]
+        rows, risky, unknown = [], 0, 0
+        force = authd_force(api)
+        same_name_safe = not force or force.get("enabled") != "yes" or force.get("key_mismatch") == "yes"
+        same_name_risk = ("low: would re-enroll under its own name; authd rejects it while the agent still holds "
+                          "its key (key_mismatch)" if same_name_safe else
+                          "MEDIUM: would re-enroll under its own name, and with <force><key_mismatch>no</key_mismatch> "
+                          "authd can delete the agent and give the name a new ID")
+        for x in agents:
+            host = agent_hostname(x)
+            row = {"id": x["id"], "name": x["name"], "os_hostname": host, "status": x.get("status")}
+            if x.get("status") != "active":
+                row["risk"] = "unknown (not active: its config can't be read)"
+                unknown += 1
+                rows.append(row)
+                continue
+            cfg, err = client_config(api, x["id"])
+            if cfg is None:
+                row["risk"] = f"unknown ({err})"
+                unknown += 1
+                rows.append(row)
+                continue
+            enr = cfg.get("enrollment") or {}
+            enabled = enr.get("enabled", "yes") == "yes"
+            would = enr.get("agent_name") or host
+            servers = cfg.get("server") or []
+            row.update({"enrollment": "yes" if enabled else "no", "agent_name": enr.get("agent_name"),
+                        "would_enroll_as": would if enabled else None,
+                        "fallback_after_s": sum((sv.get("max_retries", 5)) * sv.get("retry_interval", 10)
+                                                for sv in servers) or None})
+            if not enabled:
+                row["risk"] = "none: enrollment disabled (a lost key needs a manual re-enrollment)"
+            elif would == x["name"]:
+                row["risk"] = same_name_risk
+                if not same_name_safe:
+                    risky += 1
+            else:
+                row["risk"] = (f"HIGH: would enroll as '{would}', a new agent with a new ID, if it can't reach "
+                               "remoted while authd answers")
+                risky += 1
+            rows.append(row)
+        print(json.dumps({"authd_force": force, "agents": rows}, indent=2, ensure_ascii=False))
+        print(f"{risky} agent(s) at risk of duplicate enrollment, {unknown} not checked. Fix for an at-risk "
+              "agent: set <client><enrollment><agent_name> to its registered name in the agent's own ossec.conf "
+              "(not agent.conf), and keep the manager's <auth><force><key_mismatch> at yes.", file=sys.stderr)
+        return 1 if risky else 0
+
+    if a == "log":
+        items = manager_logs(api, "wazuh-authd", args.limit)
+        if items is None:
+            die("cannot read the manager logs (GET /manager/logs)")
+        cutoff = None
+        secs = duration_seconds(args.since)
+        if secs:
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - secs))
+        events, per_minute, last_ip = [], {}, {}
+        counts = {k: 0 for k, _ in AUTHD_PATTERNS}
+        for it in reversed(items):
+            ts, desc = it.get("timestamp", ""), it.get("description", "").strip()
+            if cutoff and ts < cutoff:
+                continue
+            for kind, rx in AUTHD_PATTERNS:
+                m = rx.search(desc)
+                if m:
+                    counts[kind] += 1
+                    ev = {"time": ts, "event": kind, **{k: v for k, v in m.groupdict().items() if v}}
+                    if kind == "request":
+                        last_ip[ev.get("name")] = ev.get("ip")
+                    elif kind in ("accepted", "rejected") and last_ip.get(ev.get("name")):
+                        ev["from"] = last_ip[ev.get("name")]
+                    events.append(ev)
+                    if kind == "request":
+                        per_minute[ts[:16]] = per_minute.get(ts[:16], 0) + 1
+                    break
+        remoted = [it.get("timestamp") for it in (manager_logs(api, "wazuh-remoted", args.limit) or [])
+                   if "Started" in it.get("description", "") and (not cutoff or it.get("timestamp", "") >= cutoff)]
+        bursts = {k: v for k, v in sorted(per_minute.items()) if v >= args.burst}
+        out = {"since": args.since, "counts": counts, "bursts_per_minute": bursts,
+               "authd_started": [e["time"] for e in events if e["event"] == "authd_start"],
+               "remoted_started": sorted(remoted),
+               "accepted": [e for e in events if e["event"] == "accepted"],
+               "replaced": [e for e in events if e["event"] == "replaced"],
+               "rejected_reasons": {}}
+        for e in events:
+            if e["event"] == "rejected":
+                why = re.sub(r"'\d+'", "'N'", e.get("why", ""))
+                out["rejected_reasons"][why] = out["rejected_reasons"].get(why, 0) + 1
+        if args.events:
+            out["events"] = events
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        print("note: reads the manager's current ossec.log only (rotated logs are not included). In a cluster, "
+              "authd runs on the master: point the API at it. 'replaced' means authd deleted an agent and gave "
+              "its name a new ID.", file=sys.stderr)
+        return 0
+    if a == "key-line":
+        if not args.agent or "," in args.agent:
+            die("key-line needs --agent ID (one agent)")
+        if sys.stdout.isatty():
+            die("refusing to print an agent key on a terminal. Pipe it straight to the host, e.g.\n"
+                "  wazuh_api.py enrollment key-line --agent 005 | ssh HOST 'sudo sh -c \"cat > "
+                "/var/ossec/etc/client.keys\"'\n(stop the agent first, start it after)")
+        s, obj = api_json(api, "GET", f"/agents/{args.agent}/key")
+        items = obj.get("data", {}).get("affected_items") or []
+        if s != 200 or not items:
+            die(f"cannot read the key of agent {args.agent} (HTTP {s}): {obj.get('detail') or obj.get('message')}")
+        line = base64.b64decode(items[0]["key"]).decode().strip()
+        if line.split()[0] != args.agent:
+            die("unexpected key format; nothing written")
+        sys.stdout.write(line + "\n")
+        print(f"wrote the client.keys line of agent {args.agent} ({line.split()[1]}) to the pipe", file=sys.stderr)
+        return 0
+    die("unknown enrollment action")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2365,6 +2617,22 @@ def main():
     sp.add_argument("--yes", action="store_true", help="run: confirm a permanent block or an internal address")
     sp.add_argument("--size", type=int, default=50)
     sp.set_defaults(fn=cmd_ar)
+
+    sp = sub.add_parser("enrollment", help="agent enrollment: check (re-enrollment risk) / duplicates / log",
+                        description="Examples:\n"
+                        "  enrollment check                 # per agent: would a lost connection make it enroll as a new agent?\n"
+                        "  enrollment duplicates            # agents that look like the same host (same OS hostname)\n"
+                        "  enrollment log --since 24h       # authd decisions: accepted, rejected (why), replaced, bursts\n"
+                        "  enrollment key-line --agent 005 | ssh HOST 'sudo sh -c \"cat > /var/ossec/etc/client.keys\"'\n"
+                        "                                   # restore an agent's original key; refuses to print it on a terminal",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("action", choices=["check", "duplicates", "log", "key-line"])
+    sp.add_argument("--agent", help="check: comma-separated agent ids (default: all); key-line: one agent id")
+    sp.add_argument("--since", default="24h", help="log: time window (default 24h)")
+    sp.add_argument("--burst", type=int, default=3, help="log: requests per minute to call a burst (default 3)")
+    sp.add_argument("--limit", type=int, default=2000, help="log: log lines to read (default 2000)")
+    sp.add_argument("--events", action="store_true", help="log: include every matched event")
+    sp.set_defaults(fn=cmd_enrollment)
 
     args = p.parse_args()
     if args.cmd == "alerts" and args.action == "top" and not args.field:
