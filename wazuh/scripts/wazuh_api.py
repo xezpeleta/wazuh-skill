@@ -23,8 +23,10 @@ Sub-commands (run with -h for details):
   upload KIND FILE             upload a rule/decoder/list file: lints rules/decoders with check_ruleset.py
                                first, backs up the old file when overwriting
   logtest                      run one or more log lines through the manager's analysis engine (4.x)
+  audit                        download all custom decoders/rules, lint them together, flag dead references
   indexer METHOD PATH          raw call to the Wazuh Indexer (alerts search, 5.x Content Manager, ...)
-  alerts top|list|histogram    ready-made alert queries (top rules/agents/IPs, recent alerts, timeline)
+  alerts top|list|histogram|wait  alert queries (top rules/agents/IPs, recent alerts, timeline;
+                               wait = poll until a test event's alert lands)
   dashboard find|export|import|validate   Wazuh dashboard saved objects (import validates fields first)
   agentconf get|check|put|status         group agent.conf with lint, backup, diff and removal guard
   sca scores|failing                     SCA/CIS results per agent and most-failed checks across a group
@@ -418,6 +420,79 @@ def cmd_upload(args):
     return rc
 
 
+def list_files(api, kind, relative_dirname):
+    s, _, d = api.request("GET", KIND_PATH[kind], {"relative_dirname": relative_dirname, "limit": "500"})
+    if s != 200:
+        die(f"could not list {kind} files in {relative_dirname} (HTTP {s})")
+    return [i for i in json.loads(d).get("data", {}).get("affected_items", []) if i.get("status") != "disabled"]
+
+
+def existing(api, path, param, names, key):
+    """Subset of names that exist on the manager (rule ids or decoder names)."""
+    found = set()
+    for i in range(0, len(names), 50):
+        chunk = names[i:i + 50]
+        s, _, d = api.request("GET", path, {param: ",".join(chunk), "limit": "1000", "select": key})
+        if s != 200:
+            return None
+        found.update(str(it[key]) for it in json.loads(d).get("data", {}).get("affected_items", []))
+    return found
+
+
+def cmd_audit(args):
+    """Download every custom decoder/rule file and lint them together, resolving references on the manager."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import check_ruleset
+    api = WazuhAPI()
+    outdir = pathlib.Path(args.output or f"wazuh-audit/{time.strftime('%Y%m%d-%H%M%S')}")
+    paths = []
+    for kind, rel in (("decoder", args.decoder_dir), ("rule", args.rule_dir)):
+        for item in sorted(list_files(api, kind, rel), key=lambda i: i["filename"]):
+            s, _, d = api.request("GET", f"{KIND_PATH[kind]}/{item['filename']}",
+                                  {"relative_dirname": rel, "raw": "true"})
+            if s != 200:
+                die(f"could not download {rel}/{item['filename']} (HTTP {s})")
+            dest = outdir / rel / item["filename"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(d)
+            paths.append(str(dest))
+    if not paths:
+        die("no custom decoder or rule files found")
+    print(f"downloaded {len(paths)} file(s) to {outdir}", file=sys.stderr)
+    ext = {}
+    errors, warnings, infos, counts = check_ruleset.check(paths, ext)
+    # references outside the custom files must exist in the stock ruleset, or the rule is dead
+    missing = []
+    for label, path, param, key, names in (
+            ("rule id (if_sid/if_matched_sid)", "/rules", "rule_ids", "id", ext.get("rules", [])),
+            ("decoder (decoded_as)", "/decoders", "decoder_names", "name", ext.get("decoders", [])),
+            ("parent decoder", "/decoders", "decoder_names", "name", ext.get("parents", []))):
+        if not names:
+            continue
+        have = existing(api, path, param, names, key)
+        if have is None:
+            infos.append(f"could not resolve {label} references on the manager: {', '.join(names)}")
+            continue
+        users = ext.get("rule_users", {}) if key == "id" else {}
+        missing += [f"{label} '{n}' is referenced but not loaded on the manager"
+                    + (f" (by rule {', '.join(users[n])}: analysisd ignores that condition, "
+                       "so the rule is dead)" if n in users else " (the rules using it can never match)")
+                    for n in names if n not in have]
+    errors = missing + errors
+    infos = [i for i in infos if not i.startswith("external")]
+    for e in errors:
+        print(f"ERROR   {e}")
+    for w in warnings:
+        print(f"WARN    {w}")
+    for i in infos:
+        print(f"INFO    {i}")
+    print()
+    for path, c in counts.items():
+        print(f"  {path}: " + ("not parsed" if c is None else f"{c[0]} rule(s), {c[1]} decoder(s)"))
+    print(f"RESULT: {'FAIL' if errors else 'PASS'} - {len(errors)} error(s), {len(warnings)} warning(s)")
+    return 1 if errors else 0
+
+
 def summarize_logtest(data):
     out = data.get("output", {})
     rule = out.get("rule", {})
@@ -440,7 +515,9 @@ def cmd_logtest(args):
     if not events:
         die("give --event (repeatable) or --events-file")
     token, results, rc = None, [], 0
-    for ev in events:
+    for n, ev in enumerate(events):
+        if n and args.delay:
+            time.sleep(args.delay)
         body = {"event": ev, "log_format": args.log_format, "location": args.location}
         if token:
             body["token"] = token
@@ -573,6 +650,24 @@ def cmd_alerts(args):
             "date_histogram": {"field": args.time_field, "fixed_interval": args.interval, "min_doc_count": 0}}}})
         out = {"index": args.index, "since": args.since, "total_alerts": total_hits(res),
                "interval": args.interval, "buckets": buckets(res["aggregations"]["h"])}
+    elif args.action == "wait":
+        fields = [f.strip() for f in args.fields.split(",") if f.strip()]
+        deadline = time.time() + args.timeout
+        while True:
+            res = search(args, {"size": args.size, "track_total_hits": True, "query": query,
+                                "sort": [{args.time_field: {"order": "desc"}}]})
+            if total_hits(res) or time.time() >= deadline:
+                break
+            time.sleep(max(0.5, min(10, deadline - time.time())))
+        rows = [{f: get_path(h.get("_source", {}), f) for f in fields} for h in res.get("hits", {}).get("hits", [])]
+        out = {"index": args.index, "since": args.since, "found": bool(rows), "total_alerts": total_hits(res),
+               "alerts": rows}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        if not rows:
+            print(f"no matching alert after {args.timeout}s. Check the event reached the manager (archives, "
+                  "if enabled), that the rule's level is >= log_alert_level, and that the manager was "
+                  "restarted after the upload.", file=sys.stderr)
+        return 0 if rows else 1
     else:  # list
         fields = [f.strip() for f in args.fields.split(",") if f.strip()]
         res = search(args, {"size": args.size, "track_total_hits": True, "query": query,
@@ -1084,6 +1179,12 @@ def main():
                     help="rule/decoder: skip the check_ruleset.py gate that runs before uploading")
     sp.set_defaults(fn=cmd_upload)
 
+    sp = sub.add_parser("audit", help="download all custom decoders/rules and lint them together (finds dead rules)")
+    sp.add_argument("-o", "--output", help="snapshot directory (default wazuh-audit/<timestamp>)")
+    sp.add_argument("--decoder-dir", default="etc/decoders")
+    sp.add_argument("--rule-dir", default="etc/rules")
+    sp.set_defaults(fn=cmd_audit)
+
     sp = sub.add_parser("logtest", help="test log lines against decoders/rules (Wazuh 4.x)")
     sp.add_argument("--event", action="append", help="log line (repeatable; same session => frequency rules work)")
     sp.add_argument("--events-file", help="file with one log line per line")
@@ -1091,6 +1192,9 @@ def main():
     sp.add_argument("--location", default="logtest", help="log location, e.g. /var/log/auth.log")
     sp.add_argument("--full", action="store_true", help="print the raw API data per event (decoder/rule/fields are nested under 'output')")
     sp.add_argument("--keep-session", action="store_true")
+    sp.add_argument("--delay", type=float, default=0,
+                    help="seconds to wait between events. Correlation timeframes use processing time, "
+                         "not event timestamps, so this is how to test a slow sequence")
     sp.set_defaults(fn=cmd_logtest)
 
     sp = sub.add_parser("indexer", help="raw call to the Wazuh Indexer (OpenSearch)")
@@ -1107,9 +1211,11 @@ def main():
                         "  alerts top rule.id --since 24h --then agent.name\n"
                         "  alerts top data.srcip --since 7d --where rule.groups=authentication_failed\n"
                         "  alerts list --since 1h --min-level 10\n"
-                        "  alerts histogram --since 24h --interval 1h --where rule.id=5710",
+                        "  alerts histogram --since 24h --interval 1h --where rule.id=5710\n"
+                        "  alerts wait --since 10m --where rule.id=100841 --where data.srcip=192.0.2.77 --timeout 300",
                         formatter_class=argparse.RawDescriptionHelpFormatter)
-    sp.add_argument("action", choices=["top", "list", "histogram"])
+    sp.add_argument("action", choices=["top", "list", "histogram", "wait"],
+                    help="wait: poll until a matching alert exists (exit 0) or --timeout passes (exit 1)")
     sp.add_argument("field", nargs="?", help="field to rank by (top only), e.g. rule.id, agent.name, data.srcip")
     sp.add_argument("--since", default="24h", help="time window, OpenSearch units: 15m, 24h, 7d (default 24h)")
     sp.add_argument("--min-level", type=int, help="only alerts with rule.level >= N")
@@ -1124,6 +1230,7 @@ def main():
     sp.add_argument("--index", default="wazuh-alerts-*", help="4.x: wazuh-alerts-* · 5.x: wazuh-findings-v5-*")
     sp.add_argument("--time-field", default="timestamp", help="4.x: timestamp · 5.x: @timestamp")
     sp.add_argument("--level-field", default="rule.level")
+    sp.add_argument("--timeout", type=int, default=300, help="wait only: seconds to keep polling (default 300)")
     sp.set_defaults(fn=cmd_alerts)
 
     sp = sub.add_parser("dashboard", help="Wazuh dashboard saved objects: find / export / import / validate; version")

@@ -192,6 +192,26 @@ Tree / correlation:
 - `if_matched_sid` / `if_matched_group` **with** `frequency`/`timeframe`: fire when the referenced
   rule matched N times within the window. Note: N is the `frequency` value, and the current event
   counts.
+
+**Correlation semantics** (all verified on 4.14.10 with logtest):
+- `frequency` must be **2–9999**. analysisd rejects `frequency="1"`, and so does the upload.
+- With `<if_sid>X</if_sid><if_matched_sid>Y</if_matched_sid>`, the current event is the X match and
+  `frequency=N` needs **N−1 earlier Y matches**. So `frequency="2"` means "at least one earlier Y".
+  That's the idiom for "success after failures" (recipe in §7).
+- `if_matched_*` **without** `frequency` is not dead. It behaves like `frequency="2"`, firing on
+  every matching event once one earlier match exists, which is usually far noisier than intended.
+  `frequency` without `timeframe` also loads and uses a default window. Set both explicitly.
+- **`timeframe` uses processing time, not the event's timestamp.** Three events stamped hours
+  apart but sent together satisfy a 5 s window, and three events stamped in the same second but
+  sent 4 s apart don't. In production, a backlog that arrives in a burst (an agent reconnecting)
+  correlates as a burst. In logtest, test slow sequences with real delays:
+  `logtest --events-file seq.txt --delay 20` (one session, 20 s between events).
+- **An event counted by a correlation alert is spent for rules of the same or lower level.**
+  With a level-10 "4 failures" rule and a "success after 4 failures" rule on the same `Y`: at
+  level 11 or 12, the success rule still fires after the burst alert. At level 10 or 8, it doesn't,
+  until enough new failures arrive. Two rules counting the same `Y` therefore interact. Give the
+  one that must always see the events the higher level, or count different base rules, and test
+  the exact combination in one logtest session.
 - `same_srcip`, `same_user`, `same_field`, `different_field`, `same_location`, etc. scope the
   counting.
 - `<options>`: `no_full_log`, `alert_by_email`, `no_email_alert`, `no_log`.
@@ -334,6 +354,44 @@ the decoder sees the whole original line, and no prematch-only decoder can claim
 This was verified end to end on 4.14.10 (logcollector → analysisd → alerts). Ban and Restore Ban
 lines alert at level 5. Unban and Found decode correctly and stay at level 0. A decoy prematch-only
 decoder matching `login] ` did not claim the `[apache-wp-login] Found` lines.
+
+**Success after failed logins** (verified on 4.14.10 with real sshd lines). Stock rule 40112
+already alerts on a success that follows a brute-force *alert* (`authentication_failures` group,
+e.g. 5763 at 8 failures). For a lower threshold, count the base failure rule directly:
+
+```xml
+<rule id="100150" level="12" frequency="5" timeframe="300">
+  <if_sid>5715</if_sid>                  <!-- the current event: sshd authentication success -->
+  <if_matched_sid>5760</if_matched_sid>  <!-- earlier events: sshd authentication failed -->
+  <same_srcip />
+  <description>sshd: login from $(srcip) succeeded after 4+ failed passwords.</description>
+  <mitre><id>T1110</id></mitre>
+</rule>
+```
+
+`frequency="5"` means 4 earlier failures plus this success: 3 failures and a success don't fire,
+and neither do 4 failures from another IP. Keep the level at or above the rules that also count
+5760 (5763 is level 10), or their alerts spend the failures first (§4). When the stock brute-force
+rule has fired too (9 failures), 40112 wins the event over a level-12 rule. At level 13 your rule
+wins (both verified).
+
+**Diagnostic rule ladder: find which condition kills a rule.** Change one thing per experiment.
+A test that changes two conditions at once proves nothing about either. Copy the failing rule
+into several siblings under the same parent, each dropping **one** condition, with distinct
+levels:
+
+```xml
+<rule id="119901" level="15"><if_sid>100840</if_sid><field name="f2b.action">^Ban$</field><field name="f2b.jail">sshd</field><description>ladder: full rule</description></rule>
+<rule id="119902" level="14"><if_sid>100840</if_sid><field name="f2b.jail">sshd</field><description>ladder: without f2b.action</description></rule>
+<rule id="119903" level="13"><if_sid>100840</if_sid><field name="f2b.action">^Ban$</field><description>ladder: without f2b.jail</description></rule>
+```
+
+Siblings are tried highest level first (§4), so logtest shows the highest rung that matches. If
+the full rule (15) loses to 14, the condition missing from 14 (`f2b.action`) is the culprit. On
+the fail2ban case, a ladder like this singled out an `<action>Ban</action>` condition at once,
+because the decoder had stored the value in `f2b.action` instead.
+Use a throwaway ID range, test only in logtest, and delete the ladder afterwards. Write down
+only what an experiment actually separated, and label everything else as a hypothesis.
 
 **Exclude a known scanner from SSH brute-force alerts**:
 

@@ -8,7 +8,9 @@ start (or silently never fires the rule):
     file is wrapped in a synthetic root before parsing)
   * rules: missing/duplicate/non-numeric ids, ids outside the custom range
     100000-120000 (unless overwrite="yes"), level outside 0-16, no description,
-    frequency without timeframe or without if_matched_*, unknown child tags
+    frequency outside 2-9999, frequency without if_matched_*, frequency without
+    timeframe or if_matched_* without frequency (both load, but rarely what was
+    meant), unknown child tags
   * decoders: missing name, <regex> without <order> (or the reverse), number of
     capture groups different from number of <order> fields, offset="after_prematch"
     on a child without <prematch> (fatal for analysisd), use_own_name that is
@@ -99,10 +101,12 @@ def split_list(text):
     return [x for x in re.split(r"[,\s]+", (text or "").strip()) if x]
 
 
-def check(paths):
-    """Lint the files together. Returns (errors, warnings, infos, per_file_counts)."""
+def check(paths, externals=None):
+    """Lint the files together. Returns (errors, warnings, infos, per_file_counts).
+    If `externals` is a dict, it is filled with the names referenced but not defined in these files:
+    {"rules": [...], "decoders": [...] (decoded_as), "parents": [...]}."""
     errors, warnings, infos = [], [], []
-    rule_ids, rule_refs = {}, set()
+    rule_ids, rule_refs = {}, {}    # rule_refs: referenced id -> ids of the rules referencing it
     rules = []          # (where, rule element)
     decs = []           # (path, where, decoder element), document order across files
     counts = {}
@@ -142,16 +146,22 @@ def check(paths):
                 warnings.append(f"{where}: unknown element <{t}>")
             if rule.get("frequency"):
                 if not rule.get("timeframe"):
-                    errors.append(f"{where}: frequency set without timeframe")
+                    warnings.append(f"{where}: frequency without timeframe uses the default window; "
+                                    "set timeframe explicitly")
                 if not tags & MATCHED_TAGS:
                     errors.append(f"{where}: frequency rules need <if_matched_sid> or <if_matched_group>")
-                elif rule.get("frequency").isdigit() and int(rule.get("frequency")) < 2:
-                    warnings.append(f"{where}: frequency < 2 makes little sense")
+                if rule.get("frequency").isdigit() and not 2 <= int(rule.get("frequency")) <= 9999:
+                    errors.append(f"{where}: frequency must be 2-9999 (analysisd rejects "
+                                  f"{rule.get('frequency')}). frequency=\"2\" already means one earlier match "
+                                  "plus the current event")
             if tags & MATCHED_TAGS and not rule.get("frequency"):
-                errors.append(f"{where}: <if_matched_*> requires frequency/timeframe attributes")
+                warnings.append(f"{where}: <if_matched_*> without frequency behaves like frequency=\"2\": it "
+                                "fires on every matching event once one earlier match exists (verified on "
+                                "4.14.10; stock 40112 relies on this). Fine if intended, otherwise set frequency")
             for tag in ("if_sid", "if_matched_sid"):
                 for el in rule.findall(tag):
-                    rule_refs.update(split_list(el.text))
+                    for ref in split_list(el.text):
+                        rule_refs.setdefault(ref, []).append(rid)
             for el in rule.findall("field"):
                 fname = el.get("name")
                 if not fname:
@@ -310,6 +320,9 @@ def check(paths):
         infos.append(f"external <decoded_as> decoders (verify they exist on the manager, or pass the "
                      f"decoder file too): {', '.join(sorted(external_decoders))}")
     external_rules = sorted(r for r in rule_refs if r not in rule_ids)
+    if externals is not None:
+        externals.update(rules=external_rules, decoders=sorted(external_decoders), parents=external_parents,
+                         rule_users={r: rule_refs[r] for r in external_rules})
     if external_rules:
         infos.append(f"external rule references (verify they exist on the manager): {', '.join(external_rules)}")
     return errors, warnings, infos, counts

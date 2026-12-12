@@ -53,7 +53,7 @@ checker, and give exact deployment and test commands for them to run.
 Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysisd` from starting,
 and while it's down, nothing is detected. So:
 
-- **Read-only calls** (GET, logtest, `info`, `download`, `alerts`, `dashboard find/export`,
+- **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
   indexer `_search`): run them freely.
 - **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
   group moves, active response, dashboard import): first tell the user exactly what will change
@@ -125,12 +125,35 @@ and while it's down, nothing is detected. So:
    `put /manager/analysisd/reload`. Try it only when you can see the answer: a 404 means it isn't
    there, so restart instead. When you give the user instructions to run themselves, give the
    restart as the main command. Then check the manager logs for errors.
-8. **Report**: the files and rule IDs, what each rule detects and at what level, the logtest
-   evidence (decoder name, extracted fields, rule ID and level per sample), and how to find the
-   alerts (`rule.id:100112` in the dashboard).
+8. **Prove it fires end to end.** Logtest passing doesn't show that the agent collects the file
+   or that the format reaching the manager matches your samples. Content that is "shipped" can
+   sit dormant for months, for example when a `<localfile>` lacks its `out_format`. Once the
+   restart is done, append one clearly synthetic line to the collected log **on the agent**:
+   a TEST-NET IP (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and an obvious test user. Then wait
+   for its alert: `alerts wait --since 15m --where rule.id=100841 --where data.srcip=192.0.2.77`
+   (exit 0 when found, 1 after `--timeout`). Level-0 rules produce no alert; check those in the
+   archives if they are enabled (no `rule` field there, which is expected) or with logtest.
+   Writing to the agent's log is outside the API: ask the user, or use their usual access, and
+   tell them the test event will be visible in the dashboard.
+9. **Report**: the files and rule IDs, what each rule detects and at what level, the logtest
+   evidence (decoder name, extracted fields, rule ID and level per sample), the end-to-end result,
+   and how to find the alerts (`rule.id:100112` in the dashboard).
 
 When writing content without manager access, finish after step 4. Deliver the files, the checker
-output, and the exact commands for steps 5–7.
+output, and the exact commands for steps 5–8.
+
+**Audit what is deployed.** `wazuh_api.py audit` downloads every custom decoder and rule file
+(`etc/decoders`, `etc/rules`) into `wazuh-audit/<timestamp>/` and lints them together. It also
+checks on the manager that every `if_sid`/`if_matched_sid`, `decoded_as` and parent reference
+exists. A missing one means analysisd ignored that condition and the rule is dead, with no error
+and no alert. Run it before any ruleset work, after other people's changes, and on a schedule
+(it only reads). Report each ERROR with the rule ID it kills.
+
+**Debugging discipline.** When a decoder or rule doesn't match, change **one** thing per
+experiment: use the marker probe for decoders and the diagnostic rule ladder for rules
+(`references/rules-decoders-4x.md` §7). A test that changed two things at once proves nothing
+about either. Write down only what an experiment actually separated, and label the rest as a
+hypothesis. Wrong "engine quirks" written down as facts mislead every later session.
 
 **Tuning false positives** works the same way: find the noisy rule in the alert (`rule.id`), then
 prefer a level-0 child rule (`<if_sid>N</if_sid>` + narrow condition) over `overwrite="yes"`. The
