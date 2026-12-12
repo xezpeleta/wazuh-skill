@@ -71,18 +71,28 @@ If your agent runs in a cloud sandbox, the scripts can only reach a manager that
 
 ## Status
 
-Used in production on Wazuh 4.14 (OpenSearch Dashboards 2.19). Fixes from that use are in the [releases](https://github.com/xezpeleta/wazuh-skill/releases).
+Used in production on Wazuh 4.14 (OpenSearch Dashboards 2.19). Since v0.4.0, each new behaviour the
+skill documents has been verified on a disposable Wazuh 4.14.10 Docker stack before it goes in
+(4.14.11 for the upgrade tests). Anything that couldn't be verified is marked **[unverified]** in
+the references. Fixes are listed in the [releases](https://github.com/xezpeleta/wazuh-skill/releases).
 
 | Area | Status |
 |---|---|
 | Connection, `info`, server API reads | Tested in production |
-| Rules and decoders: `check_ruleset.py`, `download`/`upload`, `logtest` (including frequency rules), validate and restart | Tested in production |
-| Alert investigation (`alerts`, raw indexer queries) | Tested in production |
+| Manager `ossec.conf` upload (`put /manager/configuration`) and validation | Tested in production |
+| Rules and decoders: `check_ruleset.py`, `download`/`upload`, `logtest` (including frequency rules), `audit`, validate and restart | Tested in production; engine behaviour (decoder matching, correlation, logtest timing) verified on 4.14.10 |
+| Alert investigation: `alerts` (including `alerts wait`), raw indexer queries | Tested in production; `alerts wait` on 4.14.10 |
 | Dashboards: `make_dashboard.py`, `find`/`export`/`validate`/`import` | Tested in production |
-| Agent configuration (`agentconf`), SCA reports | Tested against the mock only |
-| Agent restart, upgrade and removal | Tested against the mock only |
+| Indexer Alerting monitors and Notifications (`monitor`) | Verified on 4.14.10 with a webhook channel; Slack, Teams and email channels not tested |
+| Index retention with ISM (`ism`) | Verified on 4.14.10 |
+| Active response (`ar`) | `list`/`check` tested in production; all of `ar` verified on 4.14.10 with a real Linux agent (`firewall-drop` on iptables); Windows agents not tested |
+| Enrollment, duplicate agents, manager upgrades (`enrollment`) | `check`/`duplicates` tested in production; all of `enrollment` verified on 4.14.10 and an upgrade to 4.14.11, with Linux agents; clusters not tested |
+| Agent configuration (`agentconf`) | Mock, plus 4.14.10 checks of upload validation and how agents handle a rejected file |
+| SCA reports (`sca`) | Tested against the mock only |
+| Agent removal (`delete /agents`) | Tested in production (duplicate-agent cleanup); `status` is required, else HTTP 400 |
+| Agent restart and upgrade through the API | Tested against the mock only |
 | Dashboard multi-tenancy | Not tested yet |
-| Wazuh 5.x content | Written against the 5.0 release candidate; may change |
+| Wazuh 5.x content | Written against the 5.0 release candidate, not tested on a 5.x stack; may change |
 
 Issues and pull requests are welcome, especially reports from other Wazuh versions.
 

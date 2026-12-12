@@ -40,7 +40,7 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 | Upgrade | `PUT /agents/upgrade?agents_list=...` (`upgrade_version`, `force`, `use_http`, `wpk_repo`) → poll `GET /agents/upgrade_result?agents_list=...` |
 | Add (get key) | `POST /agents` `{"name": "web01", "ip": "any"}` → `GET /agents/{id}/key` (base64 of the agent's `client.keys` line: a secret, never print it; `enrollment key-line` pipes it) |
 | Enrollment | Agent side, effective: `GET /agents/{id}/config/agent/client` (`enrollment`, `server[].max_retries`/`retry_interval`; active agents only) · authd, effective with defaults: `GET /manager/configuration/auth/auth` (`force.*`) · duplicates and authd decisions: `enrollment duplicates` / `enrollment log` |
-| Delete | `DELETE /agents?agents_list=001,002&status=all&older_than=0s` (both `status` and `older_than` filter which listed agents really get removed; `older_than` defaults to 7d!) · add `purge=true` to also remove the key from client.keys |
+| Delete | `DELETE /agents?agents_list=001,002&status=all&older_than=0s` (`status` is required: 400 without it; both `status` and `older_than` filter which listed agents really get removed; `older_than` defaults to 7d!) · add `purge=true` to also remove the key from client.keys |
 | Syscollector inventory | `GET /syscollector/{id}/os\|hardware\|packages\|processes\|ports\|netaddr\|hotfixes` |
 | FIM / SCA / rootcheck | `GET /syscheck/{id}` · `GET /sca/{id}` · `GET /sca/{id}/checks/{policy_id}` · `PUT /syscheck?agents_list=` (run scan) |
 | Vulnerabilities | 4.8+: stored in the indexer (`wazuh-states-vulnerabilities-*`), so use `wazuh_api.py indexer`. Before 4.8: `GET /vulnerability/{id}` |

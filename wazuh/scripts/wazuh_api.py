@@ -1929,10 +1929,16 @@ def parse_ossec_conf(text):
     """commands, active-response blocks and white_list from an ossec.conf with several <ossec_config> roots."""
     import xml.etree.ElementTree as ET
     body = re.sub(r"<\?xml[^>]*\?>", "", text)
+    # Wazuh's own parser is laxer than expat: comments may contain "--" and values a bare "&".
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    body = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)", "&amp;", body)
     try:
         root = ET.fromstring(f"<root>{body}</root>")
     except ET.ParseError as e:
-        die(f"ossec.conf is not well-formed XML: {e}")
+        line, col = e.position
+        ctx = body.splitlines()[line - 1].strip()[:160] if 0 < line <= len(body.splitlines()) else ""
+        die(f"cannot parse ossec.conf ({e}); the line, comments removed: {ctx!r}. Wazuh may still accept it: "
+            "check `get /manager/configuration/validation` before assuming it is broken")
     commands, blocks, white = {}, [], []
     for oc in root.findall("ossec_config"):
         for c in oc.findall("command"):

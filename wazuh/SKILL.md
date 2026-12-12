@@ -197,10 +197,11 @@ Output conventions:
   version or OS) instead of pasting hundreds of rows. Offer to save the full list to a CSV file.
 - Every bulk call returns `affected_items` and `failed_items`. Exit code 2 means a partial failure,
   so always report which items failed and why (`failed_items[].error.message`).
-- Agent deletion: `DELETE /agents` needs `agents_list` (IDs, or `all`). It then keeps only the
-  agents matching `status` and `older_than`. `older_than` defaults to **7d** and is measured from the
+- Agent deletion: `DELETE /agents` needs `agents_list` (IDs, or `all`) **and `status`**. Without
+  `status` the API answers 400 "Missing query parameter 'status'" (4.8 to 4.14). It then keeps only
+  the agents matching `status` and `older_than`. `older_than` defaults to **7d** and is measured from the
   last keep-alive, or from the **registration date for never_connected agents**. So
-  "disconnected for more than 30 days" is `status=disconnected&older_than=30d`. Without `status`,
+  "disconnected for more than 30 days" is `status=disconnected&older_than=30d`. With `status=all`,
   long-registered never_connected agents are deleted too. Agents filtered out come back in
   `failed_items` (code 1731), which is expected; report it rather than retrying.
 - Before a manager restart or upgrade, run `enrollment check`. Agents whose hostname differs from
