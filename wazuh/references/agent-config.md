@@ -137,6 +137,31 @@ manager's ossec.conf.
 `command`/`full_command` only run when the agent allows remote commands
 (`logcollector.remote_commands=1` in the agent's `local_internal_options.conf`), so say so.
 
+**Give a log a real syslog header with `out_format`.** Use this when an application log has its
+own header that looks like syslog (`2026-12-11 23:31:43,041 fail2ban.actions [813551]: ...`), so
+the pre-decoder half-parses it, or when you want decoders keyed on `program_name`. See
+`rules-decoders-4x.md` §7.
+
+```xml
+<localfile>
+  <log_format>syslog</log_format>
+  <location>/var/log/fail2ban.log</location>
+  <out_format>$(timestamp) $(hostname) fail2ban: $(log)</out_format>
+</localfile>
+```
+
+This was verified on 4.14.10. The event arrives as `Dec 12 11:54:02 web01 fail2ban: <original line>`,
+the pre-decoder sets `program_name=fail2ban`, and the full original line stays available to
+decoders. Keep the default `$(timestamp)`: it renders in the classic syslog format, which the
+pre-decoder recognises.
+
+**Rolling a `<localfile>` out to many hosts**: put it in the group's `agent.conf` with
+`agentconf put` (§2: backup, diff, check). Don't run a shell loop over each host's `ossec.conf`.
+`ossec.conf` often has several `<ossec_config>` blocks, so `sed` on `</ossec_config>` inserts the
+block several times. When the hosts aren't in a suitable group yet, create one, move **one pilot
+agent** into it, confirm events arrive decoded (logtest, then `alerts`/archives), and only then
+add the rest.
+
 ## 6. SCA
 
 ```bash

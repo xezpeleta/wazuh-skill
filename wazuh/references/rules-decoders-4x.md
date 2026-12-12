@@ -24,6 +24,17 @@ So a new rule usually fails for one of two reasons: the decoder never extracted 
 filters on, or it hangs off a parent rule (`if_sid`) that doesn't match. Run logtest
 first to see what is actually decoded, then write the rule against that output.
 
+**Pre-decoding decides which decoders are even tried** (verified on 4.14.10):
+- If the pre-decoder extracts a `program_name`, only decoders with a `<program_name>` are tried.
+  A prematch-only decoder is **never** tried on that event, however well its prematch matches.
+- If there is no `program_name`, only the decoders without one are tried, in load order
+  (`ruleset/decoders`, then `etc/decoders`, files alphabetically, then document order). The first
+  parent whose prematch matches wins.
+- Decoders match against what is left **after** the header is stripped, not the full line. A line
+  can lose its timestamp and its first token even when logtest's `predecoder` shows only a
+  `timestamp` (see §7: application logs that look like syslog). `predecoder` lists the extracted
+  fields, not the remaining text. To see that text, use the marker probe (§7).
+
 ## 2. Files
 
 | What | Path on manager | Notes |
@@ -59,18 +70,44 @@ contains `<rule_dir>etc/rules</rule_dir>` and `<decoder_dir>etc/decoders</decode
 
 Elements:
 - `program_name`: matched against the pre-decoded syslog program name (OS_Match). This is the
-  cheapest way to pick a parent.
+  cheapest way to pick a parent, and the only way when the event has a syslog header (§1).
 - `prematch`: quick filter (OS_Regex by default). It is required on the parent when there is no
   `program_name`, e.g. for logs with no syslog header.
 - `regex` + `order`: one capture group per field in `order`, in sequence. `offset` can be
   `after_parent`, `after_prematch` or `after_regex`. Using an offset makes the regex start after
-  that point, which keeps it short and faster.
+  that point, which keeps it short and faster. **On a child, `offset="after_prematch"` needs the
+  child's own `<prematch>`.** Without one, analysisd refuses to start (`(2120): Invalid offset
+  value`), and the API rejects the upload with error 1113. Root decoders keyed on `program_name`
+  are exempt (stock `imapd` does this).
 - `type="pcre2"` on `prematch`/`regex` gives full PCRE2 (lookarounds, `{n}`, `[a-z]`).
 - Field names in `order`: the static ones are `srcip, dstip, srcport, dstport, protocol, action,
   id, url, data, extra_data, status, system_name, srcuser, dstuser`. **Any other name** is a
   dynamic field (e.g. `acme.session_id`). Rules match dynamic fields with
   `<field name="acme.session_id">`.
-- `use_own_name="true"` on a child shows the child name in the alert instead of the parent's.
+- **The event's decoder name is the parent's.** `decoder.name` and `<decoded_as>` use the parent
+  name even when a child extracted the fields, so `<decoded_as>acme-vpn-auth</decoded_as>` never
+  matches. Key rules on the parent name and tell children apart by their fields. The exception
+  is `<use_own_name>true</use_own_name>`: the event then carries the child's name, but **only if
+  that child has its own `<prematch>`**. Without one, the element is silently ignored (verified
+  on 4.14.10).
+
+**How children are chosen** (verified on 4.14.10). Children with *different* names are
+first-match-wins, not "try them all":
+- A child **with** a `<prematch>` is skipped when its prematch fails, and the next child is tried.
+  So when a source has several line shapes, give each child its own prematch.
+- A child **without** a prematch is taken as soon as it's reached. If its regex then fails, the
+  chain stops: later children never run. A `^(.*)$` debugging child placed last never fires.
+- Only the first matching child extracts fields. To extract optional or moving fields from one
+  line, use sibling decoders (below).
+
+**Several parents with the same name** are alternative prematches for one decoder. The stock
+ruleset does this, e.g. `cisco-ios`. But **a child attaches only to the same-name parents loaded
+before it** (verified on 4.14.10). Files load alphabetically, so the same parent name in two
+custom files (for example after copying a decoder into `local_decoder.xml` to test it) gives
+each definition a different set of children. The symptom is "the parent matches, the children
+don't". Keep one definition per parent name, or put all definitions before all children in one
+file. `check_ruleset.py` warns about both cases, and `upload decoder` warns when a name you
+upload already exists in another file on the manager.
 
 **Sibling decoders.** Several decoders with the *same name* and the same parent, each with its own
 `regex` and `order`. All of them are tried, so fields can be extracted from a log whose segments
@@ -138,6 +175,9 @@ Matching options (all of them must match):
 - `srcip`, `dstip` (accept CIDR and `!` negation), `user`, `srcport`, `dstport`, `program_name`,
   `hostname`, `location`, `action`, `id`, `url`, `status`, `protocol`, `system_name`, `data`,
   `extra_data`.
+  These tags check the **static** field of that name. `<action>Ban</action>` checks the decoder's
+  `action` field, so it never matches when the decoder stored the value in a dynamic field such
+  as `f2b.action`. In that case use `<field name="f2b.action">`.
 - `field name="x" [type="pcre2"] [negate="yes"]`: any decoded/dynamic field.
 - `list field="srcip" lookup="address_match_key">etc/lists/blocked-ips</list>`: CDB lookup.
   Lookups: `match_key`, `not_match_key`, `match_key_value` (+`check_value`), `address_match_key`,
@@ -145,7 +185,10 @@ Matching options (all of them must match):
 - `time` (e.g. `6 pm - 8:30 am`), `weekday` (`weekends`, `monday - friday`).
 
 Tree / correlation:
-- `if_sid` (comma-separated IDs), `if_group`, `if_level`: make this a child rule.
+- `if_sid` (comma-separated IDs), `if_group`, `if_level`: make this a child rule. **Children are
+  tried highest level first**, whatever their order in the file (verified on 4.14.10). When a
+  level-10 and a level-4 child both match, the level-10 one wins, so overlapping conditions don't
+  behave like an if/else chain written top to bottom.
 - `if_matched_sid` / `if_matched_group` **with** `frequency`/`timeframe`: fire when the referenced
   rule matched N times within the window. Note: N is the `frequency` value, and the current event
   counts.
@@ -174,6 +217,12 @@ Level guide (Wazuh's rule classification): 0 ignored · 2 low-priority system no
 Escapes inside OS_Regex: `\\ \( \) \$ \| \< \.`. A literal dot in an IP pattern is fine as
 `\d+.\d+.\d+.\d+`, because an unescaped `.` is literal in OS_Regex. Anything harder:
 `type="pcre2"`.
+
+The following was verified on 4.14.10 in a `<prematch>`. It's backwards from other regex dialects:
+plain `.` is a **literal** dot (`a.c` does not match `abc`), and `\.` matches **any** character.
+`[` and `]` are literal. `\s+`, ` +`, literal runs of spaces and `|` alternation all work, and
+the API accepts them. If a pattern "never matches", suspect the text it runs on (§1, §7) before
+the syntax.
 XML escaping still applies: write `&amp;`, `&lt;`, `&gt;` inside patterns.
 
 ## 6. Changing stock content safely
@@ -198,10 +247,9 @@ XML escaping still applies: write `&amp;`, `&lt;`, `&gt;` inside patterns.
 
 **Custom app (no syslog header)**: `2026-12-01T10:22:01Z acme-api level=WARN event=login_failed user=bob ip=203.0.113.9`
 
-The pre-decoder recognises several timestamp formats (syslog, ISO 8601, ...) and strips them
-before decoders run. A `prematch` anchored on the timestamp can therefore silently fail. Anchor
-the parent on the stable part of the line instead, and check logtest **Phase 1** (`predecoder` in
-`wazuh_api.py logtest` output) to see what is left of the line:
+Some timestamp formats are stripped before decoders run and some are not: in a test, this line
+reached the decoders whole. Never anchor a prematch on the timestamp. Anchor it on a stable part
+of the message, and when in doubt check with the marker probe (next example):
 
 ```xml
 <decoder name="acme-api">
@@ -213,6 +261,79 @@ the parent on the stable part of the line instead, and check logtest **Phase 1**
   <order>acme.level, action, dstuser, srcip</order>
 </decoder>
 ```
+
+**Marker probe: see the exact text decoders receive.** Use it whenever logtest shows no decoder or
+an unexpected one, *before* rewriting a regex. Add a unique marker to a copy of a sample line and
+let a throwaway decoder capture everything it sees:
+
+```xml
+<decoder name="zz-probe">
+  <prematch>PROBEXYZ</prematch>
+  <regex type="pcre2">^(.*)$</regex>
+  <order>probe_text</order>
+</decoder>
+```
+
+Run logtest on `<real line> PROBEXYZ`. `probe_text` is the post-header text, and `predecoder`
+shows the extracted `timestamp`/`hostname`/`program_name`. If an event has a `program_name`, the
+probe can't fire (§1). Then the answer is already known: key the decoder on `<program_name>`.
+No real event carries the marker, so the probe is harmless if it reaches production. Remove it
+afterwards anyway.
+
+**Application logs that look like syslog** (fail2ban, many Python/Java apps):
+`2026-12-11 23:31:43,041 fail2ban.actions        [813551]: NOTICE  [sshd] Ban 203.0.113.7`
+
+Verified on 4.14.10: `YYYY-MM-DD HH:MM:SS,mmm` is a format the pre-decoder knows. It strips the
+timestamp **and the next token** (`fail2ban.actions `), leaves no hostname or program_name, and
+decoders see `       [813551]: NOTICE  [sshd] Ban ...`. A prematch on `fail2ban` can never match.
+The same timestamp without `,mmm` is *not* stripped, and the stock `windows-date-format` decoder
+claims the line. A hand-typed sample can therefore behave differently from the real log, so test
+with real lines.
+
+Don't build on that half-parsed header. Give the events a real one on the agent with
+`out_format` (in the group's `agent.conf`, see `agent-config.md` §5):
+
+```xml
+<localfile>
+  <log_format>syslog</log_format>
+  <location>/var/log/fail2ban.log</location>
+  <out_format>$(timestamp) $(hostname) fail2ban: $(log)</out_format>
+</localfile>
+```
+
+`$(timestamp)` renders as `Dec 12 11:54:02`. The pre-decoder then sets `program_name=fail2ban`,
+the decoder sees the whole original line, and no prematch-only decoder can claim these events
+(§1). Then key the parent on `program_name` and give each child its own prematch:
+
+```xml
+<decoder name="fail2ban">
+  <program_name>^fail2ban$</program_name>
+</decoder>
+<decoder name="fail2ban-fields">
+  <parent>fail2ban</parent>
+  <prematch type="pcre2">\]: \w+\s+\[[^\]]+\] (?:Ban|Unban|Restore Ban|Found) </prematch>
+  <regex type="pcre2">\]: (\w+)\s+\[([^\]]+)\] (Ban|Unban|Restore Ban|Found) (\S+)</regex>
+  <order>f2b.level, f2b.jail, f2b.action, srcip</order>
+</decoder>
+```
+
+```xml
+<group name="fail2ban,">
+  <rule id="100840" level="0">
+    <decoded_as>fail2ban</decoded_as>            <!-- the parent name, see §3 -->
+    <description>fail2ban messages grouped.</description>
+  </rule>
+  <rule id="100841" level="5">
+    <if_sid>100840</if_sid>
+    <field name="f2b.action">^Ban$|^Restore Ban$</field>   <!-- dynamic field: not <action> -->
+    <description>fail2ban: $(srcip) banned in jail $(f2b.jail).</description>
+  </rule>
+</group>
+```
+
+This was verified end to end on 4.14.10 (logcollector → analysisd → alerts). Ban and Restore Ban
+lines alert at level 5. Unban and Found decode correctly and stay at level 0. A decoy prematch-only
+decoder matching `login] ` did not claim the `[apache-wp-login] Found` lines.
 
 **Exclude a known scanner from SSH brute-force alerts**:
 
@@ -239,8 +360,27 @@ the parent on the stable part of the line instead, and check logtest **Phase 1**
 
 ## 8. Common errors (from `ossec.log` / `GET /manager/logs -p level=error`)
 
-- `Invalid decoder name: 'x'` or `Parent decoder name invalid`: the parent is defined *after* the
-  child, or doesn't exist. Within a file, parents must come first.
+- `Invalid decoder name: 'x'` has two causes:
+  1. A **rule** has `<decoded_as>x</decoded_as>` and no decoder `x` is loaded. This is the
+     confusing one: uploading a *decoder* file that removes or renames `x` fails with
+     `1113 XML syntax error: Invalid decoder name: 'x'` even though the file you sent doesn't
+     mention `x`. The API test-loads the whole ruleset and keeps the old file. To rename or move
+     a decoder, work in this order: (1) upload decoders with the new name, keeping the old one,
+     (2) upload the rules using the new name, (3) upload the decoders without the old name.
+     `upload decoder` warns when this would happen.
+  2. `Parent decoder name invalid`: the parent is defined *after* the child, or doesn't exist.
+     Within a file, parents must come first.
+- API error **1113** ("XML syntax error: ...") wraps analysisd's own load error. Read the
+  message after the colon. For example, `(2120): Invalid offset value: 'after_prematch'` means a
+  child decoder uses `offset="after_prematch"` without its own `<prematch>`.
+- **Logtest shows old behaviour after an upload**: a *new* logtest session reads the ruleset from
+  disk, so no restart is needed for logtest (verified on 4.14.10). A *reused* session (a `token`,
+  or `--keep-session`) keeps the ruleset it started with. The live pipeline only picks up changes
+  after a restart or reload. Allow time after a restart before you judge real events (a delay
+  of about 30 s has been observed in production).
+- **"rule: None" in archives**: an event whose final rule is level 0 is archived without
+  `rule` (verified on 4.14.10). That's expected and doesn't mean the rule failed. Check level-0
+  rules with logtest, and alerting rules in `wazuh-alerts-*`.
 - `Duplicate rule ID` / `rule ID conflict`: pick another ID, or add `overwrite="yes"`.
 - `Signature ID 'N' was not found ... Invalid 'if_sid'`: the parent rule doesn't exist (it may
   live in a file that loads later, or the ID is a typo).

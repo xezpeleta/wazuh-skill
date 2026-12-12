@@ -20,7 +20,8 @@ Sub-commands (run with -h for details):
   info                         API/manager version, cluster mode, agent summary
   get|put|post|delete PATH     raw API call, e.g.  get /agents -p status=disconnected -p select=id,name
   download KIND NAME           fetch a rule/decoder/list file as raw text   (KIND = rule|decoder|list)
-  upload KIND FILE             upload a rule/decoder/list file (backs up the old one first when overwriting)
+  upload KIND FILE             upload a rule/decoder/list file: lints rules/decoders with check_ruleset.py
+                               first, backs up the old file when overwriting
   logtest                      run one or more log lines through the manager's analysis engine (4.x)
   indexer METHOD PATH          raw call to the Wazuh Indexer (alerts search, 5.x Content Manager, ...)
   alerts top|list|histogram    ready-made alert queries (top rules/agents/IPs, recent alerts, timeline)
@@ -294,10 +295,82 @@ def duplicate_rule_ids(api, ids, target_name):
     return dups
 
 
+def decoder_names_in(xml_text):
+    """Decoder names defined in a decoders file, skipping commented-out ones."""
+    text = re.sub(r"<!--.*?-->", "", xml_text, flags=re.S)
+    return sorted(set(re.findall(r"<decoder\b[^>]*\bname\s*=\s*[\"']([^\"']+)", text)))
+
+
+def lint_before_upload(path):
+    """Run check_ruleset.py on the file. Returns True when it has no errors."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    try:
+        import check_ruleset
+    finally:
+        sys.path.pop(0)
+    errors, warnings, infos, _ = check_ruleset.check([str(path)])
+    for e in errors:
+        print(f"check_ruleset ERROR: {e}", file=sys.stderr)
+    for w in warnings:
+        print(f"check_ruleset WARN:  {w}", file=sys.stderr)
+    for i in infos:
+        print(f"check_ruleset INFO:  {i}", file=sys.stderr)
+    return not errors
+
+
+def decoder_preflight(api, src_text, name, old_text):
+    """Warn about decoder names defined elsewhere, and about names this upload removes that rules use."""
+    names = decoder_names_in(src_text)
+    elsewhere = {}
+    for i in range(0, len(names), 50):
+        chunk = names[i:i + 50]
+        s, _, d = api.request("GET", "/decoders", {"decoder_names": ",".join(chunk), "limit": "500"})
+        if s != 200:
+            print(f"warning: could not check decoder names on the manager (HTTP {s})", file=sys.stderr)
+            break
+        for item in json.loads(d).get("data", {}).get("affected_items", []):
+            if item.get("filename") != name:
+                elsewhere.setdefault(item["name"], set()).add(
+                    f"{item.get('relative_dirname', '')}/{item.get('filename')}")
+    for dn, files in sorted(elsewhere.items()):
+        print(f"warning: decoder '{dn}' is also defined in {', '.join(sorted(files))}. Same-name parents "
+              "are alternatives, and a child attaches only to those loaded before it (files load "
+              "alphabetically): keep one definition unless that is intended.", file=sys.stderr)
+    if old_text is None:
+        return
+    removed = sorted(set(decoder_names_in(old_text)) - set(names) - set(elsewhere))
+    if not removed:
+        return
+    users, offset = {}, 0
+    while True:
+        s, _, d = api.request("GET", "/rules", {"limit": "500", "offset": str(offset),
+                                                "select": "id,filename,details"})
+        if s != 200:
+            return
+        data = json.loads(d).get("data", {})
+        items = data.get("affected_items", [])
+        for it in items:
+            da = (it.get("details") or {}).get("decoded_as")
+            if da in removed:
+                users.setdefault(da, []).append(f"{it['id']} ({it.get('filename')})")
+        offset += len(items)
+        if not items or offset >= data.get("total_affected_items", 0):
+            break
+    for dn, rules in sorted(users.items()):
+        print(f"warning: this upload removes decoder '{dn}', which rules still use in <decoded_as>: "
+              f"{', '.join(rules[:10])}{' ...' if len(rules) > 10 else ''}. The API will reject it with "
+              "'Invalid decoder name'. Order: upload decoders that keep the old name, update the rules, "
+              "then remove the old decoder.", file=sys.stderr)
+
+
 def cmd_upload(args):
     api = WazuhAPI()
     src = pathlib.Path(args.file)
     name = args.name or src.name
+    if args.kind in ("rule", "decoder") and not args.no_check:
+        if not lint_before_upload(src):
+            die(f"refusing to upload {src}: check_ruleset.py found errors (above). Fix them, or pass "
+                "--no-check to upload anyway.")
     base = f"{KIND_PATH[args.kind]}/{name}"
     params = {}
     if args.relative_dirname:
@@ -317,6 +390,12 @@ def cmd_upload(args):
                 + ", ".join(f"{i} ({f})" for i, f in sorted(dups.items()))
                 + f". Duplicate ids are ignored by analysisd (only the first is loaded).{hint} "
                 "Use overwrite=\"yes\" on the rule to redefine a stock rule, or --allow-duplicate-ids to force.")
+    if args.kind == "decoder":
+        old_text = None
+        if exists:
+            s, _, old = api.request("GET", base, {**params, "raw": "true"})
+            old_text = old.decode(errors="replace") if s == 200 else None
+        decoder_preflight(api, src.read_text(errors="replace"), name, old_text)
     if args.overwrite:
         params["overwrite"] = "true"
         s, _, old = api.request("GET", base, {**params, "raw": "true"})
@@ -328,6 +407,11 @@ def cmd_upload(args):
             print(f"backup of current {name} -> {bpath}", file=sys.stderr)
     s, ctype, d = api.request("PUT", base, params, src.read_bytes(), "application/octet-stream")
     rc = emit(s, ctype, d)
+    if rc != 0 and b"Invalid decoder name" in d:
+        print("hint: 'Invalid decoder name: X' means a rule's <decoded_as> (or a child's <parent>) names "
+              "X and, after this upload, no decoder X would exist. The API test-loads the whole ruleset "
+              "and kept the old file. If you are renaming or removing X: upload decoders that still "
+              "define X, update the rules, then remove X.", file=sys.stderr)
     if rc == 0:
         print("uploaded. Test it with `logtest`, then validate config and restart/reload "
               "the manager so analysisd picks it up.", file=sys.stderr)
@@ -996,6 +1080,8 @@ def main():
                     help="rule: upload even if its rule ids already exist in another file")
     sp.add_argument("--relative-dirname")
     sp.add_argument("--backup-dir", default="wazuh-backups")
+    sp.add_argument("--no-check", action="store_true",
+                    help="rule/decoder: skip the check_ruleset.py gate that runs before uploading")
     sp.set_defaults(fn=cmd_upload)
 
     sp = sub.add_parser("logtest", help="test log lines against decoders/rules (Wazuh 4.x)")

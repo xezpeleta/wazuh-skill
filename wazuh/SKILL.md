@@ -83,26 +83,43 @@ and while it's down, nothing is detected. So:
 2. **See what Wazuh already does with them.** `scripts/wazuh_api.py logtest --event '<line>' --location /var/log/x.log`
    (add `--log-format json` etc. if needed). A stock decoder often parses the log already, and then
    you only need a child rule with `<if_sid>`. Write a decoder only for the fields that aren't decoded.
+   Test **every line shape** of the source. If a custom decoder that belongs to another app claims
+   one of them (an unanchored prematch such as `login] `), that's a collision: report it, because
+   that app's rules and active responses will fire on this source.
+   **If no decoder or the wrong decoder matches, find out what the decoders see before writing any
+   regex.** Check `predecoder`: with a `program_name`, only `<program_name>` decoders are tried.
+   Without one, run the marker probe (`references/rules-decoders-4x.md` §7). A log that looks like
+   syslog, with its own `<date> <component> [pid]:` header, is half-parsed by the pre-decoder. Fix
+   it on the agent with `out_format` and key the decoder on `program_name` (same §7).
 3. **Write the XML** in a dedicated file (e.g. `acme_rules.xml`, `acme_decoders.xml`) instead of
    piling everything into local_rules.xml. Use the ID range 100000–120000 and check that it is free:
    `get /rules -p rule_ids=100100-100199`. Follow the patterns in `references/rules-decoders-4x.md`:
    a level-0 grouping rule keyed on `decoded_as`, child rules for each condition,
    `frequency`/`if_matched_sid`/`same_srcip` for correlation, a `<description>` with `$(field)`,
    MITRE IDs and compliance groups.
-4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`. Fix every
-   ERROR. Confirm each "external reference" it lists with the API.
+4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`. Pass
+   the decoder and rule files **together**, so `<decoded_as>` and field references are
+   cross-checked. Fix every ERROR and read every WARN. Confirm each "external reference" it lists
+   with the API. `upload` runs the same check and refuses files with errors.
+   When you write files through the shell, read them back before checking (`cat`, or `od -c` for
+   backslashes): heredocs and `sed` can silently eat `\`.
 5. **Upload** (needs confirmation): decoders first, then rules:
    `upload decoder acme_decoders.xml` then `upload rule acme_rules.xml` (add `--overwrite` to replace).
+   If you are renaming or removing a decoder that rules use, the order is: new decoders (old
+   names still present), then rules, then decoders without the old names. Otherwise the API
+   rejects the upload with `Invalid decoder name`.
    The file on the manager is named after the **local basename** unless you pass `--name`: uploading
    a working copy like `/tmp/live-local_rules.xml` would create a second rules file. To replace a
    file, use `--name local_rules.xml --overwrite`. `upload rule` refuses when the file's rule IDs
    already exist in another file (duplicate IDs are silently ignored by analysisd), and says which
    file to target. Afterwards, `get /rules/files` should show no unexpected new file.
 6. **Test on the engine**: run `logtest` again with the samples, including events that should *not*
-   alert. For frequency rules, send N events in one call (`--events-file`, which shares the session)
-   and confirm the correlation rule fires on the Nth one. The default output is a per-event
-   summary (`decoder`, `decoded_fields`, `rule`, `alert`, `messages`); with `--full` the raw API
-   data is returned and the decoder/rule/fields sit under `output`.
+   alert. Each `logtest` call opens a new session, which reads the uploaded files from disk, so no
+   restart is needed for this step. For frequency rules, send N events in one call
+   (`--events-file`, which shares the session) and confirm the correlation rule fires on the Nth
+   one. The default output is a per-event summary (`decoder`, `decoded_fields`, `rule`, `alert`,
+   `messages`); with `--full` the raw API data is returned and the decoder/rule/fields sit under
+   `output`.
 7. **Activate** (needs confirmation): validate the config, then restart with `put /manager/restart`
    (`put /cluster/restart` in a cluster). Very recent 4.x versions also offer the lighter
    `put /manager/analysisd/reload`. Try it only when you can see the answer: a 404 means it isn't
