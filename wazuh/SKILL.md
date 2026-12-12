@@ -1,12 +1,12 @@
 ---
 name: wazuh
-description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for managing agents (list, filter disconnected/outdated, restart, upgrade, groups, centralized agent.conf, removal), checking manager/cluster health, logs and config, editing centralized agent configuration (agent.conf, FIM/syscheck paths and ignores, whodata, log collection), SCA/CIS compliance results, writing or fixing custom Wazuh rules and decoders (4.x XML or 5.x YAML/Sigma), testing them with logtest, uploading them, investigating alerts in the Wazuh indexer (what fired, noisiest rules, top attacking IPs, timelines), tuning noisy or false-positive alerts, building/exporting/importing Wazuh dashboards and visualizations, Indexer Alerting monitors and notification channels (threshold, spread and silent-agent alerts to Slack, Teams, email or webhooks), index retention with ISM policies (old alerts, full indexer disk), and migrating 4.x rules to 5.x. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (list, disconnected/outdated, restart, upgrade, groups, removal), manager/cluster health, logs and config, centralized agent.conf (FIM/syscheck, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML or 5.x YAML/Sigma) with logtest and upload, alert investigation in the Wazuh indexer (noisiest rules, top IPs, timelines), noise tuning, dashboards and visualizations, active response (IP blocking, firewall-drop, allowlist, timeouts), indexer Alerting monitors and notifications (Slack, Teams, email, webhook), index retention with ISM (full disk, old alerts), and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
 license: MIT
 ---
 
 # Wazuh
 
-This skill covers six jobs:
+This skill covers seven jobs:
 1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
 2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
    real engine, deploy them, and confirm they fire.
@@ -16,6 +16,7 @@ This skill covers six jobs:
 5. **Agent configuration**: group `agent.conf` (FIM, log collection), and SCA compliance results.
 6. **Indexer monitors and retention**: Alerting monitors that notify a channel, and ISM policies that
    delete old indices.
+7. **Active response**: automatic and manual responses (IP blocks) on agents.
 
 Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
 backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
@@ -56,11 +57,12 @@ Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysi
 and while it's down, nothing is detected. So:
 
 - **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
-  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`): run them freely.
+  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`): run them
+  freely.
   `monitor run` is a dry run and sends nothing.
 - **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
   group moves, active response, dashboard import, `monitor put`, `monitor test-channel`, creating a
-  channel, `ism apply`): first tell the user exactly what will change
+  channel, `ism apply`, `ar run`, any `ossec.conf` upload): first tell the user exactly what will change
   and on which agents, files or objects, and wait for an OK. When the user's request already gives
   the go-ahead for a well-defined change ("delete them", "restart those"), that counts as the OK,
   but still preview the exact set first and stop if it differs from what they described.
@@ -301,6 +303,33 @@ Pitfalls:
      version.
 4. Run `ism show` again after a few ISM cycles: indices managed, nothing failed. Report the
    deletions.
+
+## Workflow H: active response
+
+Read `references/active-response.md`. Active response changes production hosts on its own, and a bad
+trigger locks out users, admins or the manager.
+1. `ar list` and `ar check` show what is configured. A fresh install has no response blocks.
+2. Design the response with the user. Trigger on exact rule ids or a full group name, and include
+   the sibling rules: sshd brute force is 5712 for unknown users and 5763 for existing ones.
+   - `rules_group` is a substring match.
+   - `level` means ≥ N, and covers hundreds of rules.
+   - Set a timeout well above the trigger rule's `ignore`.
+   - Use `location local` (`all` runs on every agent).
+   - Fill `<white_list>` first: the manager, jump hosts, scanners, monitoring, proxies.
+3. Download the manager's `ossec.conf` (`get /manager/configuration -p raw=true`). Add a new
+   `<ossec_config>` block at the end, then run `ar check new.conf --since 30d`. Show the user the impact
+   preview: alerts and IPs it would have acted on, internal addresses, alerts without `srcip`.
+4. Upload it (`put /manager/configuration`, octet-stream; the API refuses invalid files), validate,
+   and restart (a change). Pilot it on one agent with `defined-agent` first.
+5. Prove it on the pilot:
+   - Send synthetic lines from a TEST-NET IP.
+   - Check that the IP is in the host's firewall and in `ar history --srcip IP`.
+   - Check that it's unblocked after the timeout.
+6. Manual blocks: `ar run --agent ID --command firewall-drop --srcip IP` uses the configured timeout.
+   - It refuses allowlisted IPs, and needs `--yes` for internal or permanent blocks.
+   - The API can't unblock. Removing a block means running the script's `delete` on the host (§6).
+7. Tell the user that agent restarts (including `agent.conf` pushes and upgrades) lift every active
+   block.
 
 ## When things fail
 

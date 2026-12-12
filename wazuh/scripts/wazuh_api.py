@@ -32,6 +32,7 @@ Sub-commands (run with -h for details):
   sca scores|failing                     SCA/CIS results per agent and most-failed checks across a group
   monitor channels|check|run|put|...     Indexer Alerting monitors (dry run before save) and Notifications
   ism show|check|apply                   retention (Index State Management) with a deletion preview
+  ar list|check|run|history              active response: config lint with impact preview, manual run, history
 
 Dashboard variables: WAZUH_DASHBOARD_URL (e.g. https://wazuh-dashboard.example), WAZUH_DASHBOARD_USER /
 WAZUH_DASHBOARD_PASSWORD (default to the indexer credentials), WAZUH_DASHBOARD_TENANT (optional,
@@ -1898,6 +1899,282 @@ def cmd_ism(args):
     return 0
 
 
+# -- Active response ----------------------------------------------------------
+# Verified on Wazuh 4.14.10 with a real agent: see references/active-response.md.
+
+AR_LOCATIONS = ("local", "server", "defined-agent", "all")
+SRCIP_COMMANDS = ("firewall-drop", "host-deny", "route-null", "win_route-null", "netsh", "firewalld-drop",
+                  "ipfw", "pf", "npf")
+
+
+def api_json(api, method, path, params=None, body=None, content_type=None):
+    s, _, d = api.request(method, path, params, body, content_type)
+    try:
+        obj = json.loads(d)
+    except json.JSONDecodeError:
+        obj = {}
+    return s, obj
+
+
+def parse_ossec_conf(text):
+    """commands, active-response blocks and white_list from an ossec.conf with several <ossec_config> roots."""
+    import xml.etree.ElementTree as ET
+    body = re.sub(r"<\?xml[^>]*\?>", "", text)
+    try:
+        root = ET.fromstring(f"<root>{body}</root>")
+    except ET.ParseError as e:
+        die(f"ossec.conf is not well-formed XML: {e}")
+    commands, blocks, white = {}, [], []
+    for oc in root.findall("ossec_config"):
+        for c in oc.findall("command"):
+            name = (c.findtext("name") or "").strip()
+            commands[name] = {"executable": (c.findtext("executable") or "").strip(),
+                              "timeout_allowed": (c.findtext("timeout_allowed") or "no").strip()}
+        for b in oc.findall("active-response"):
+            d = {k: (b.findtext(k) or "").strip() for k in
+                 ("disabled", "command", "location", "agent_id", "level", "rules_id", "rules_group", "timeout")}
+            if d["command"] or d["location"]:     # skip the agent-side block (disabled/ca_store)
+                blocks.append({k: v for k, v in d.items() if v})
+        for g in oc.findall("global"):
+            white += [w.text.strip() for w in g.findall("white_list") if w.text]
+    return commands, blocks, white
+
+
+def in_white_list(ip, white):
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for w in white:
+        try:
+            if addr in ipaddress.ip_network(w, strict=False):
+                return True
+        except ValueError:
+            continue          # hostname regexes such as ^localhost.localdomain$
+    return False
+
+
+INTERNAL_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10",
+                 "fc00::/7", "fe80::/10", "::1/128")
+
+
+def private_ip(ip):
+    """RFC 1918, loopback, link-local, CGNAT (not TEST-NET, which Python's is_private includes)."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in ipaddress.ip_network(n) for n in INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
+
+
+def block_label(b):
+    trig = ", ".join(f"{k}={b[k]}" for k in ("rules_id", "rules_group", "level") if k in b) or "no trigger"
+    return f"{b.get('command')} @ {b.get('location')} ({trig}, timeout={b.get('timeout', 'none')})"
+
+
+def block_query(b, groups_matched):
+    """OpenSearch filter for the alerts a block reacts to, or None when it can't be expressed."""
+    keys = [k for k in ("rules_id", "rules_group", "level") if k in b]
+    if len(keys) != 1:
+        return None
+    if "rules_id" in b:
+        return {"terms": {"rule.id": [x.strip() for x in re.split(r"[,|]", b["rules_id"]) if x.strip()]}}
+    if "rules_group" in b:
+        return {"terms": {"rule.groups": groups_matched or ["__none__"]}}
+    try:
+        return {"range": {"rule.level": {"gte": int(b["level"])}}}
+    except ValueError:
+        return None
+
+
+def check_ar(api, text, since=None):
+    commands, blocks, white = parse_ossec_conf(text)
+    errors, warns, report = [], [], []
+    all_groups = None
+    for b in blocks:
+        label = block_label(b)
+        item = {"block": label}
+        cmd = b.get("command")
+        loc = b.get("location")
+        if b.get("disabled") == "yes":
+            item["disabled"] = True
+            report.append(item)
+            continue
+        if cmd not in commands:
+            errors.append(f"{label}: command '{cmd}' has no <command> definition (the manager refuses the file: 1303)")
+        if loc not in AR_LOCATIONS:
+            errors.append(f"{label}: location '{loc}' must be one of {', '.join(AR_LOCATIONS)} (1302)")
+        if loc == "defined-agent" and not b.get("agent_id"):
+            errors.append(f"{label}: defined-agent needs <agent_id> (1304)")
+        if not any(k in b for k in ("rules_id", "rules_group", "level")):
+            errors.append(f"{label}: no rules_id, rules_group or level. The manager accepts it, but it NEVER fires")
+        if "level" in b and "rules_id" not in b and "rules_group" not in b:
+            s, obj = api_json(api, "GET", "/rules", {"level": f"{b['level']}-16", "limit": "1"})
+            n = obj.get("data", {}).get("total_affected_items")
+            warns.append(f"{label}: level-only trigger reacts to every rule of level >= {b['level']}"
+                         + (f" ({n} rules loaded)" if n else "") + ", including noisy or spoofable ones. "
+                         "Prefer rules_id or an exact rules_group")
+        if cmd in commands and commands[cmd]["executable"].split(".")[0] in SRCIP_COMMANDS:
+            if not b.get("timeout"):
+                warns.append(f"{label}: no <timeout>: blocks are permanent and must be removed by hand on the host")
+            elif commands[cmd]["timeout_allowed"] != "yes":
+                warns.append(f"{label}: <timeout> set but command '{cmd}' has timeout_allowed=no")
+        if loc == "all":
+            warns.append(f"{label}: location all runs it on every agent, not only the one that saw the attack")
+        matched = None
+        if "rules_group" in b:
+            if all_groups is None:
+                s, obj = api_json(api, "GET", "/rules/groups", {"limit": "100000"})
+                all_groups = obj.get("data", {}).get("affected_items", [])
+            want = b["rules_group"].strip().strip("|")
+            matched = sorted(g for g in all_groups if want and want in g)
+            item["groups_matched"] = matched
+            extra = [g for g in matched if g != want]
+            if extra:
+                warns.append(f"{label}: rules_group is a substring match, so '{want}' also matches "
+                             f"{', '.join(extra[:8])}{' ...' if len(extra) > 8 else ''}")
+            if not matched:
+                errors.append(f"{label}: no loaded rule has a group containing '{want}': it never fires")
+        if "rules_id" in b:
+            ids = [x.strip() for x in re.split(r"[,|]", b["rules_id"]) if x.strip()]
+            s, obj = api_json(api, "GET", "/rules", {"rule_ids": ",".join(ids), "limit": "500"})
+            found = {str(r["id"]): r for r in obj.get("data", {}).get("affected_items", [])}
+            missing = [i for i in ids if i not in found]
+            if missing:
+                errors.append(f"{label}: rule id(s) {', '.join(missing)} not loaded: that part never fires")
+            item["rules"] = [{"id": i, "level": r.get("level"), "description": r.get("description"),
+                              "ignore": (r.get("details") or {}).get("ignore")} for i, r in found.items()]
+            for i, r in found.items():
+                ign = (r.get("details") or {}).get("ignore")
+                if ign and b.get("timeout") and int(b["timeout"]) <= int(str(ign).split()[0] or 0):
+                    warns.append(f"{label}: timeout {b['timeout']}s <= rule {i} ignore={ign}s: once unblocked, the "
+                                 "same source isn't re-detected until the ignore window ends")
+        if since and os.environ.get("WAZUH_INDEXER_URL"):
+            q = block_query(b, matched)
+            if q is None:
+                item["impact"] = "not previewed (no trigger, or several trigger kinds combined)"
+            else:
+                body = {"size": 0, "track_total_hits": True,
+                        "query": {"bool": {"filter": [q, {"range": {"timestamp": {"gte": f"now-{since}"}}}]}},
+                        "aggs": {"ip": {"terms": {"field": "data.srcip", "size": 500}},
+                                 "agents": {"cardinality": {"field": "agent.name"}},
+                                 "rules": {"terms": {"field": "rule.id", "size": 10}}}}
+                s, ctype, d = indexer_request("POST", "/wazuh-alerts-*/_search", body=json.dumps(body).encode())
+                if s == 200:
+                    res = json.loads(d)
+                    ips = [x["key"] for x in res["aggregations"]["ip"]["buckets"]]
+                    total = total_hits(res)
+                    with_ip = sum(x["doc_count"] for x in res["aggregations"]["ip"]["buckets"])
+                    item["impact"] = {
+                        "window": since, "matching_alerts": total, "alerts_without_srcip": total - with_ip,
+                        "distinct_srcips": len(ips), "agents": res["aggregations"]["agents"]["value"],
+                        "top_rules": [{"id": x["key"], "count": x["doc_count"]}
+                                      for x in res["aggregations"]["rules"]["buckets"]],
+                        "would_block_private": [ip for ip in ips if private_ip(ip) and not in_white_list(ip, white)][:20],
+                        "allowlisted_seen": [ip for ip in ips if in_white_list(ip, white)][:20]}
+                    if cmd in commands and commands[cmd]["executable"].split(".")[0] in SRCIP_COMMANDS \
+                            and total and with_ip == 0:
+                        warns.append(f"{label}: none of the {total} matching alerts in {since} has data.srcip, so "
+                                     f"{cmd} has nothing to block")
+                    if item["impact"]["would_block_private"] and cmd in commands \
+                            and commands[cmd]["executable"].split(".")[0] in SRCIP_COMMANDS:
+                        warns.append(f"{label}: would have blocked internal addresses in {since}: "
+                                     f"{', '.join(item['impact']['would_block_private'][:5])}. Add the legitimate "
+                                     "ones to <white_list>")
+        report.append(item)
+    if blocks and not [w for w in white if w not in ("127.0.0.1", "^localhost.localdomain$")]:
+        warns.append("white_list has only localhost: add the manager, jump hosts, scanners and monitoring "
+                     "systems so a response can never cut them off")
+    return errors, warns, {"white_list": white, "blocks": report}
+
+
+def cmd_ar(args):
+    a = args.action
+    if a == "history":
+        flt = [{"term": {"rule.groups": "active_response"}}, {"range": {"timestamp": {"gte": f"now-{args.since}"}}}]
+        if args.srcip:
+            flt.append({"term": {"data.srcip": args.srcip}})
+        if args.agent:
+            flt.append({"term": {"agent.name": args.agent}})
+        body = {"size": args.size, "track_total_hits": True, "query": {"bool": {"filter": flt}},
+                "sort": [{"timestamp": {"order": "desc"}}]}
+        s, ctype, d = indexer_request("POST", "/wazuh-alerts-*/_search", body=json.dumps(body).encode())
+        if s != 200:
+            return emit(s, ctype, d)
+        res = json.loads(d)
+        rows, last = [], {}
+        for h in res["hits"]["hits"]:
+            src = h["_source"]
+            row = {"time": src.get("timestamp"), "agent": get_path(src, "agent.name"),
+                   "program": (get_path(src, "data.parameters.program") or "").split("/")[-1],
+                   "command": get_path(src, "data.command"), "srcip": get_path(src, "data.srcip"),
+                   "trigger_rule": get_path(src, "data.parameters.alert.rule.id"), "rule": get_path(src, "rule.id")}
+            rows.append(row)
+            last.setdefault((row["agent"], row["program"], row["srcip"]), row)
+        still = [{"agent": k[0], "program": k[1], "srcip": k[2], "since": v["time"], "trigger_rule": v["trigger_rule"]}
+                 for k, v in last.items() if v["command"] == "add" and k[2]]
+        print(json.dumps({"since": args.since, "total": total_hits(res), "events": rows,
+                          "last_event_is_add": still}, indent=2, ensure_ascii=False))
+        print("note: 'add' is logged even when execd aborts a duplicate, and permanent (!command) or custom "
+              "scripts may log nothing. Confirm on the host before calling something blocked.", file=sys.stderr)
+        return 0
+    api = WazuhAPI()
+    if a in ("list", "check"):
+        if a == "check" and args.file:
+            text = pathlib.Path(args.file).read_text()
+        else:
+            s, _, d = api.request("GET", "/manager/configuration", {"raw": "true"})
+            if s != 200:
+                die(f"cannot read the manager's ossec.conf (HTTP {s})")
+            text = d.decode(errors="replace")
+        if a == "list":
+            commands, blocks, white = parse_ossec_conf(text)
+            print(json.dumps({"commands": commands, "blocks": [block_label(b) for b in blocks],
+                              "white_list": white}, indent=2, ensure_ascii=False))
+            if not blocks:
+                print("no <active-response> block: nothing runs automatically.", file=sys.stderr)
+            return 0
+        errs, warns, rep = check_ar(api, text, args.since)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        for w in warns:
+            print(f"WARN   {w}")
+        for e in errs:
+            print(f"ERROR  {e}")
+        print(f"RESULT: {'FAIL' if errs else 'PASS'} - {len(errs)} error(s), {len(warns)} warning(s)")
+        return 1 if errs else 0
+    if a == "run":
+        if not (args.agent and args.command and args.srcip):
+            die("ar run needs --agent ID --command NAME --srcip IP")
+        s, _, d = api.request("GET", "/manager/configuration", {"raw": "true"})
+        commands, blocks, white = parse_ossec_conf(d.decode(errors="replace"))
+        if in_white_list(args.srcip, white):
+            die(f"{args.srcip} is in <white_list>; refusing to act on it")
+        if private_ip(args.srcip) and not args.yes:
+            die(f"{args.srcip} is an internal address. Confirm with the user, then add --yes")
+        timeouts = sorted({b.get("timeout") for b in blocks if b.get("command") == args.command and b.get("timeout")})
+        if timeouts:
+            name = f"{args.command}{timeouts[0]}"
+            note = f"configured response '{name}': undone automatically after {timeouts[0]}s"
+        else:
+            exe = commands.get(args.command, {}).get("executable") or args.command
+            name = f"!{exe}"
+            note = (f"no configured block with a timeout for '{args.command}', so this runs '{name}' directly: "
+                    "PERMANENT until removed on the host")
+            if not args.yes:
+                die(note + ". Confirm with the user, then add --yes")
+        print(f"{note}; agent {args.agent}, srcip {args.srcip}", file=sys.stderr)
+        body = {"command": name, "arguments": [], "alert": {"data": {"srcip": args.srcip}}}
+        s, ctype, d = api.request("PUT", "/active-response", {"agents_list": args.agent},
+                                  json.dumps(body).encode(), "application/json")
+        rc = emit(s, ctype, d)
+        if rc == 0:
+            print("sent. Check it with `ar history --srcip IP` and on the host (firewall rules).", file=sys.stderr)
+        return rc
+    die("unknown ar action")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2070,6 +2347,24 @@ def main():
                     help="apply: confirm attaching when that deletes existing indices right away")
     sp.add_argument("--backup-dir", default="wazuh-backups")
     sp.set_defaults(fn=cmd_ism)
+
+    sp = sub.add_parser("ar", help="active response: list / check (lint + impact preview) / run / history",
+                        description="Examples:\n"
+                        "  ar list                                  # commands, response blocks, white_list\n"
+                        "  ar check                                 # lint the live config, preview impact over 7d\n"
+                        "  ar check new-ossec.conf --since 30d      # lint a proposed ossec.conf before uploading\n"
+                        "  ar run --agent 001 --command firewall-drop --srcip 203.0.113.7\n"
+                        "  ar history --since 24h [--srcip IP] [--agent NAME]",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("action", choices=["list", "check", "run", "history"])
+    sp.add_argument("file", nargs="?", help="check: an ossec.conf to lint instead of the live one")
+    sp.add_argument("--since", default="7d", help="check: impact window; history: time window (default 7d)")
+    sp.add_argument("--agent", help="run: agent id; history: agent name")
+    sp.add_argument("--command", help="run: command name as in <command><name>")
+    sp.add_argument("--srcip", help="run/history: source IP")
+    sp.add_argument("--yes", action="store_true", help="run: confirm a permanent block or an internal address")
+    sp.add_argument("--size", type=int, default=50)
+    sp.set_defaults(fn=cmd_ar)
 
     args = p.parse_args()
     if args.cmd == "alerts" and args.action == "top" and not args.field:

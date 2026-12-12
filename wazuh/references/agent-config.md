@@ -74,6 +74,12 @@ Valid sections inside `<agent_config>`: `syscheck`, `rootcheck`, `localfile`, `w
 `remote`, `ruleset`, `vulnerability-detection`, `cluster`) are **not** valid here; they belong in the
 manager's ossec.conf.
 
+The `active-response` section is accepted in `agent.conf`, but `repeated_offenders` set there was
+ignored on 4.14.10. It only worked in the agent's local `ossec.conf`. Response blocks
+(`<command>`, triggers, `<timeout>`) live in the manager's `ossec.conf`. See
+`references/active-response.md`. Pushing `agent.conf` restarts the agents, which lifts every timed
+active-response block on them.
+
 ## 4. FIM (syscheck) recipes
 
 ```xml

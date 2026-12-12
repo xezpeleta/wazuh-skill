@@ -43,7 +43,7 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 | Syscollector inventory | `GET /syscollector/{id}/os\|hardware\|packages\|processes\|ports\|netaddr\|hotfixes` |
 | FIM / SCA / rootcheck | `GET /syscheck/{id}` · `GET /sca/{id}` · `GET /sca/{id}/checks/{policy_id}` · `PUT /syscheck?agents_list=` (run scan) |
 | Vulnerabilities | 4.8+: stored in the indexer (`wazuh-states-vulnerabilities-*`), so use `wazuh_api.py indexer`. Before 4.8: `GET /vulnerability/{id}` |
-| Active response | `PUT /active-response?agents_list=001` body `{"command": "!firewall-drop", "arguments": [], "alert": {"data": {"srcip": "1.2.3.4"}}}` |
+| Active response | `PUT /active-response?agents_list=001` body `{"command": "firewall-drop600", "arguments": [], "alert": {"data": {"srcip": "1.2.3.4"}}}`. The name is a configured response (command + timeout). `!firewall-drop` runs the script directly and is permanent. Use `ar run`, and see `references/active-response.md` §6 |
 
 ## Groups (centralized config)
 

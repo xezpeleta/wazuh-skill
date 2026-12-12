@@ -11,6 +11,7 @@ It follows the open Agent Skills format (a `SKILL.md` with instructions, plus re
 - **Alert investigation:** queries the Wazuh indexer for the noisiest rules, top source IPs and timelines, and helps tune false positives.
 - **Dashboards:** builds, validates, exports and imports OpenSearch Dashboards saved objects. Fields are checked against the index pattern before import.
 - **Indexer monitors and retention:** builds Alerting monitors (threshold, password-spray and silent-agent alerts to a webhook, Slack, Teams or email), dry-runs them before saving, and manages ISM retention policies with a preview of what would be deleted.
+- **Active response:** lints response blocks (trigger pitfalls, timeouts, allowlist) with a preview of what they would have blocked, runs manual blocks safely, and shows block/unblock history.
 - **Agent configuration:** edits centralized `agent.conf` (FIM/syscheck, whodata, log collection) safely: lint, backup, diff and a guard against dropping existing settings. Also reports SCA/CIS results.
 - **Migration:** helps move 4.x rules to 5.x.
 
@@ -18,7 +19,7 @@ The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
 | Script | Purpose |
 |---|---|
-| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `monitor`, `ism`, ...) |
+| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `monitor`, `ism`, `ar`, ...) |
 | `check_ruleset.py` | Offline lint for 4.x rule and decoder XML |
 | `make_dashboard.py` | Builds dashboard NDJSON from a small spec |
 
