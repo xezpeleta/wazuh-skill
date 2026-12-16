@@ -95,87 +95,53 @@ and while it's down, nothing is detected. So:
 
 ## Workflow A: writing a rule or decoder (4.x)
 
-1. **Get real samples.** Ask for 2–5 raw log lines exactly as they reach the manager (with the syslog
-   header if they have one), plus the condition to detect. Without samples you're guessing at the
-   format, so make at least one realistic sample and label it as an assumption.
-2. **See what Wazuh already does with them.** `scripts/wazuh_api.py logtest --event '<line>' --location /var/log/x.log`
-   (add `--log-format json` etc. if needed). A stock decoder often parses the log already, and then
-   you only need a child rule with `<if_sid>`. Write a decoder only for the fields that aren't decoded.
-   Test **every line shape** of the source. If a custom decoder that belongs to another app claims
-   one of them (an unanchored prematch such as `login] `), that's a collision: report it, because
-   that app's rules and active responses will fire on this source.
-   **If no decoder or the wrong decoder matches, find out what the decoders see before writing any
-   regex.** Check `predecoder`: with a `program_name`, only `<program_name>` decoders are tried.
-   Without one, run the marker probe (`references/rules-decoders-4x.md` §7). A log that looks like
-   syslog, with its own `<date> <component> [pid]:` header, is half-parsed by the pre-decoder. Fix
-   it on the agent with `out_format` and key the decoder on `program_name` (same §7).
-3. **Write the XML** in a dedicated file (e.g. `acme_rules.xml`, `acme_decoders.xml`) instead of
-   piling everything into local_rules.xml. Use the ID range 100000–120000 and check that it is free:
-   `get /rules -p rule_ids=100100-100199`. Follow the patterns in `references/rules-decoders-4x.md`:
-   a level-0 grouping rule keyed on `decoded_as`, child rules for each condition,
-   `frequency`/`if_matched_sid`/`same_srcip` for correlation, a `<description>` with `$(field)`,
-   MITRE IDs and compliance groups.
-4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`. Pass
-   the decoder and rule files **together**, so `<decoded_as>` and field references are
-   cross-checked. Fix every ERROR and read every WARN. Confirm each "external reference" it lists
-   with the API. `upload` runs the same check and refuses files with errors.
-   When you write files through the shell, read them back before checking (`cat`, or `od -c` for
-   backslashes): heredocs and `sed` can silently eat `\`.
-5. **Upload** (needs confirmation): decoders first, then rules:
-   `upload decoder acme_decoders.xml` then `upload rule acme_rules.xml` (add `--overwrite` to replace).
-   If you are renaming or removing a decoder that rules use, the order is: new decoders (old
-   names still present), then rules, then decoders without the old names. Otherwise the API
-   rejects the upload with `Invalid decoder name`.
-   The file on the manager is named after the **local basename** unless you pass `--name`: uploading
-   a working copy like `/tmp/live-local_rules.xml` would create a second rules file. To replace a
-   file, use `--name local_rules.xml --overwrite`. `upload rule` refuses when the file's rule IDs
-   already exist in another file (duplicate IDs are silently ignored by analysisd), and says which
-   file to target. Afterwards, `get /rules/files` should show no unexpected new file.
-6. **Test on the engine**: run `logtest` again with the samples, including events that should *not*
-   alert. Each `logtest` call opens a new session, which reads the uploaded files from disk, so no
-   restart is needed for this step. For frequency rules, send N events in one call
-   (`--events-file`, which shares the session) and confirm the correlation rule fires on the Nth
-   one. The default output is a per-event summary (`decoder`, `decoded_fields`, `rule`, `alert`,
-   `messages`); with `--full` the raw API data is returned and the decoder/rule/fields sit under
-   `output`.
-7. **Activate** (needs confirmation): validate the config, then restart with `put /manager/restart`
-   (`put /cluster/restart` in a cluster). Very recent 4.x versions also offer the lighter
-   `put /manager/analysisd/reload`. Try it only when you can see the answer: a 404 means it isn't
-   there, so restart instead. When you give the user instructions to run themselves, give the
-   restart as the main command. Then check the manager logs for errors.
-8. **Prove it fires end to end.** Logtest passing doesn't show that the agent collects the file
-   or that the format reaching the manager matches your samples. Content that is "shipped" can
-   sit dormant for months, for example when a `<localfile>` lacks its `out_format`. Once the
-   restart is done, append one clearly synthetic line to the collected log **on the agent**:
-   a TEST-NET IP (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and an obvious test user. Then wait
-   for its alert: `alerts wait --since 15m --where rule.id=100841 --where data.srcip=192.0.2.77`
-   (exit 0 when found, 1 after `--timeout`). Level-0 rules produce no alert; check those in the
-   archives if they are enabled (no `rule` field there, which is expected) or with logtest.
-   Writing to the agent's log is outside the API: ask the user, or use their usual access, and
-   tell them the test event will be visible in the dashboard.
-9. **Report**: the files and rule IDs, what each rule detects and at what level, the logtest
-   evidence (decoder name, extracted fields, rule ID and level per sample), the end-to-end result,
-   and how to find the alerts (`rule.id:100112` in the dashboard).
+Syntax, engine behaviour and recipes: `references/rules-decoders-4x.md`.
 
-When writing content without manager access, finish after step 4. Deliver the files, the checker
-output, and the exact commands for steps 5–8.
+1. **Get real samples**: 2–5 raw lines exactly as they reach the manager, plus the condition to detect. If
+   there are none, write a realistic one and label it as an assumption.
+2. **See what Wazuh already does with them**: `logtest --event '<line>' --location /var/log/x.log`
+   (`--log-format json` etc. if needed). Often a stock decoder works and you only need a child rule with
+   `<if_sid>`. Test **every line shape**. If another app's custom decoder claims one, report the
+   collision: its rules and active responses will fire on this source.
+   **If no decoder or the wrong one matches, find out what the decoders see before writing any regex**:
+   check `predecoder`, then use the marker probe (§7).
+3. **Write the XML** in a dedicated file (`acme_rules.xml`, `acme_decoders.xml`), with free IDs in
+   100000–120000 (`get /rules -p rule_ids=100100-100199`): a level-0 grouping rule on `decoded_as`, child
+   rules per condition, correlation, `$(field)` descriptions, MITRE IDs and compliance groups.
+4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`, both files
+   **together**. Fix every ERROR, read every WARN, and confirm the "external references" with the API.
+   Read files written through the shell back first: heredocs and `sed` can eat `\`.
+5. **Estimate the volume**: before deploying, count how often the condition already occurs
+   (`alerts top` or `alerts histogram` on the parent rule and conditions, over 7d) and tell the user the
+   expected alerts per day. If it's noise, narrow it or lower the level. Events that produce no alert
+   today can only be counted in the archives, if they're indexed. Otherwise say the volume is unknown.
+6. **Upload** (needs confirmation): decoders first, then rules (`upload decoder F`, `upload rule F`;
+   `--overwrite` to replace). Renaming or removing a decoder in use needs a specific order (§8).
+   The remote file is named after the **local basename** unless you pass `--name`, so to replace a file use
+   `--name local_rules.xml --overwrite`.
+7. **Test on the engine**: `logtest` again, including events that must *not* alert. No restart is needed
+   for this. For frequency rules, send N events in one call with `--events-file`.
+8. **Activate** (needs confirmation): validate, restart, and check the logs (see Change discipline).
+9. **Prove it fires end to end.** Logtest doesn't show that the agent collects the file or sends that
+   format. After the restart, append one clearly synthetic line to the log **on the agent** (TEST-NET IP
+   `192.0.2.x`, `198.51.100.x` or `203.0.113.x`, obvious test user), then wait for it:
+   `alerts wait --since 15m --where rule.id=100841 --where data.srcip=192.0.2.77`. Level-0 rules produce no
+   alert. Writing to the agent's log is outside the API: ask the user, or use their usual access.
+10. **Report**: files and rule IDs, what each detects and its level, expected volume, logtest evidence per
+    sample, the end-to-end result, and how to find the alerts.
 
-**Audit what is deployed.** `wazuh_api.py audit` downloads every custom decoder and rule file
-(`etc/decoders`, `etc/rules`) into `wazuh-audit/<timestamp>/` and lints them together. It also
-checks on the manager that every `if_sid`/`if_matched_sid`, `decoded_as` and parent reference
-exists. A missing one means analysisd ignored that condition and the rule is dead, with no error
-and no alert. Run it before any ruleset work, after other people's changes, and on a schedule
-(it only reads). Report each ERROR with the rule ID it kills.
+Without manager access, finish after step 4, then deliver the files, the checker output, and the exact
+commands for the remaining steps. Give the restart as the main command, not the newer reload endpoint.
 
-**Debugging discipline.** When a decoder or rule doesn't match, change **one** thing per
-experiment: use the marker probe for decoders and the diagnostic rule ladder for rules
-(`references/rules-decoders-4x.md` §7). A test that changed two things at once proves nothing
-about either. Write down only what an experiment actually separated, and label the rest as a
-hypothesis. Wrong "engine quirks" written down as facts mislead every later session.
+**Audit what is deployed:** `audit` downloads all custom decoders and rules, lints them together and finds
+references to missing rules or decoders, which make a rule dead with no error. It only reads. Run it
+before ruleset work and after other people's changes. Report each ERROR with the rule it kills.
 
-**Tuning false positives** works the same way: find the noisy rule in the alert (`rule.id`), then
-prefer a level-0 child rule (`<if_sid>N</if_sid>` + narrow condition) over `overwrite="yes"`. The
-child rule survives upgrades and leaves the original logic intact.
+**Debugging:** change **one** thing per experiment (§7), and label anything an experiment didn't separate
+as a hypothesis. Wrong "engine quirks" written down as facts mislead later sessions.
+
+**False positives:** prefer a level-0 child rule (`<if_sid>N</if_sid>` + narrow condition) over
+`overwrite="yes"`. It survives upgrades and leaves the original logic intact.
 
 ## Workflow B: detection content on 5.x
 
@@ -204,23 +170,15 @@ python3 $S indexer POST '/wazuh-alerts-*/_search' --data '{"size":10,"sort":[{"t
 ```
 
 Output conventions:
-- Keep only the fields the user needs (`select=`), and summarize large lists (counts by status,
-  version or OS) instead of pasting hundreds of rows. Offer to save the full list to a CSV file.
-- Every bulk call returns `affected_items` and `failed_items`. Exit code 2 means a partial failure,
-  so always report which items failed and why (`failed_items[].error.message`).
-- Agent deletion: `DELETE /agents` needs `agents_list` (IDs, or `all`) **and `status`**. Without
-  `status` the API answers 400 "Missing query parameter 'status'" (4.8 to 4.14). It then keeps only
-  the agents matching `status` and `older_than`. `older_than` defaults to **7d** and is measured from the
-  last keep-alive, or from the **registration date for never_connected agents**. So
-  "disconnected for more than 30 days" is `status=disconnected&older_than=30d`. With `status=all`,
-  long-registered never_connected agents are deleted too. Agents filtered out come back in
-  `failed_items` (code 1731), which is expected; report it rather than retrying.
-- Before a manager restart or upgrade, run `enrollment check`. Agents whose hostname differs from
-  their registered name can re-enroll as duplicates (Workflow I).
-- Restarts only reach **active** agents. Disconnected ones fail with code 1707, which is
-  expected, so list them separately in the report.
-- For alert questions ("what fired last night", "top attacking IPs"), use `indexer` searches or
-  aggregations over `wazuh-alerts-*` (4.x) or `wazuh-findings-v5-*` (5.x).
+- Keep only the fields the user needs (`select=`), and summarize large lists by status, version or OS. Offer
+  a CSV for the full list.
+- Exit code 2 means a partial failure: report which items failed and why (`failed_items[].error.message`).
+- **Agent deletion** needs `agents_list` **and `status`**. `older_than` defaults to **7d**, measured from the
+  last keep-alive, or from the **registration date for never_connected agents**. "Disconnected for more
+  than 30 days" is `status=disconnected&older_than=30d`; `status=all` would also delete long-registered
+  never_connected agents. Agents filtered out come back as code 1731: report them, don't retry.
+- Before a manager restart or upgrade, run `enrollment check` (Workflow I).
+- Restarts only reach **active** agents. Disconnected ones fail with code 1707: list them separately.
 
 ## Workflow D: alert investigation and noise tuning
 
@@ -245,23 +203,15 @@ python3 $S alerts top data.srcip --since 7d --where rule.groups=authentication_f
 ## Workflow E: dashboards
 
 Read `references/alerts-and-dashboards.md` §6–8.
-- **Find / back up / move**: `dashboard find`, `dashboard export --id dashboard:<id> -o x.ndjson`
-  (includes its visualizations), then `dashboard import` on the target.
-- **Build**: first run `dashboard find --type index-pattern` to get the real index-pattern id. Check
-  that the fields you want exist (`alerts top <field> --since 7d` should return buckets). Write a
-  spec and generate it with `scripts/make_dashboard.py spec.json -o x.ndjson`, then import it
-  (needs confirmation, but creating a brand-new dashboard the user asked for is that
-  confirmation). Keep the spec file next to the NDJSON so the dashboard can be edited and
-  regenerated later.
-- `dashboard import` first checks the objects against the real index pattern: missing fields
-  (with "did you mean"), non-aggregatable fields such as `full_log`, and broken references. If it
-  refuses, fix the spec. Use `dashboard validate x.ndjson` to check without importing.
-- Every dashboard panel needs a `version`, or the dashboard imports fine but opens **empty**.
-  `make_dashboard.py` sets it from the spec's `panel_version` (use `dashboard version`), and
-  `dashboard import` fills any missing ones from the target dashboard.
-- Read the import response: `success:false` means some objects weren't imported. Fix them and
-  re-import. Use `--overwrite` only for your own objects or with the user's OK, and back up first.
-- Report the dashboard title and id, what each panel shows, and the files to keep.
+- **Find / back up / move**: `dashboard find`, `dashboard export --id dashboard:<id> -o x.ndjson`, then
+  `dashboard import` on the target.
+- **Build**: get the index-pattern id (`dashboard find --type index-pattern`) and check that each field has
+  data (`alerts top <field> --since 7d`). Write a spec, run `scripts/make_dashboard.py spec.json -o x.ndjson`,
+  and import it. Creating a new dashboard the user asked for needs no further confirmation. Keep the spec
+  next to the NDJSON.
+- If the import refuses, fix the spec. `success:false` in the response means some objects weren't imported.
+- Use `--overwrite` only for your own objects or with the user's OK, and back up first.
+- Report the title and id, what each panel shows, and the files to keep.
 
 ## Workflow F: agent configuration (agent.conf, FIM, SCA)
 
@@ -281,44 +231,23 @@ Read `references/agent-config.md`.
 
 ## Workflow G: Indexer monitors and retention
 
-Read `references/monitors-and-retention.md`. Decide first whether this needs a monitor at all (§1):
-- A per-host correlation within minutes is an analysisd rule (Workflow A).
-- One notification per alert is the manager's `<integration>`.
-- Monitors are for counts across agents, long windows, distinct values, and the absence of events.
+Read `references/monitors-and-retention.md`. First decide whether this needs a monitor (§1): a per-host
+correlation within minutes is a rule (Workflow A), and one notification per alert is the manager's
+`<integration>`. Monitors are for counts across agents, long windows, distinct values and absent events.
 
-**Monitors:**
-1. `monitor channels` lists the notification channels. If there isn't one, ask the user for one.
-2. Write the monitor JSON from a recipe in §5, then run `monitor check m.json` and fix every ERROR.
-3. `monitor run m.json` is a dry run that sends nothing. Show the user the hit and bucket counts, the
-   buckets that trigger, and the rendered message. Set the threshold from those numbers, and say how
-   often it would have fired on current data.
-4. `monitor put m.json` saves it (a change). `--overwrite` replaces an existing monitor and backs it up.
-5. Prove it end to end: send a synthetic burst from TEST-NET IPs, then after one interval run
-   `monitor alerts --monitor NAME`, and ask the user to confirm the message arrived.
+**Monitors:** `monitor channels` → write the JSON from a recipe (§5) → `monitor check` → `monitor run` (a dry
+run that sends nothing) → `monitor put` (a change) → prove it with a synthetic burst and `monitor alerts`.
+- Set the threshold from the dry run. Show the user the counts, what triggers, the rendered message, and
+  how often it would have fired.
+- `monitor run` exits 2 when shards failed: the counts are too low.
 
-Pitfalls:
-- Bucket-level message templates get counts only from `ctx.results` with a `terms` aggregation.
-  `agg_alert_content` and `composite` render empty.
-- Query-level actions repeat on every run unless throttled.
-- Doc-level monitors refuse `wazuh-alerts-*`.
-- `monitor run` exits 2 when shards failed: the counts are low. That's usually a field mapped as
-  text in some index.
-
-**Retention (ISM):**
-1. `ism show` gives the policies, then per index family the size, oldest age, how many indices are
-   managed, and failed actions. Turn that into GB per day, and tell the user what the retention they
-   ask for will cost in disk.
-2. The retention period is the user's decision (compliance). Write the policy from §8, then run
-   `ism check policy.json --id NAME`. Never use a `wazuh-*` pattern: it would delete
-   `wazuh-states-*`, the inventory and vulnerability state.
-3. `ism apply` saves the policy. Only indices created after that get it.
-   - `--attach-existing` manages the existing indices too. It refuses, and lists them, when that
-     would delete indices right away. Show the user that list and re-run with `--yes` only after
-     their OK.
-   - Updating a policy needs `--overwrite --update-managed`, or indices already on it keep the old
-     version.
-4. Run `ism show` again after a few ISM cycles: indices managed, nothing failed. Report the
-   deletions.
+**Retention (ISM):** `ism show` → policy from §8 → `ism check policy.json --id NAME` → `ism apply` (a change) →
+`ism show` again after a few cycles.
+- The retention period is the user's decision (compliance). Tell them what it costs in disk.
+- Never use a `wazuh-*` pattern: it would delete `wazuh-states-*`, the inventory and vulnerability state.
+- A policy only applies to new indices. `--attach-existing` refuses, with a list, when it would delete
+  indices right away. Show the user that list, and use `--yes` only after their OK.
+- Updating a policy needs `--overwrite --update-managed`, or managed indices keep the old version.
 
 ## Workflow H: active response
 
@@ -326,52 +255,31 @@ Read `references/active-response.md`, and `references/host-protection.md` if the
 CrowdSec, firewalld or nftables. Active response changes production hosts on its own, and a bad
 trigger locks out users, admins or the manager.
 1. `ar list` and `ar check` show what is configured. A fresh install has no response blocks.
-2. Design the response with the user. Trigger on exact rule ids or a full group name, and include
-   the sibling rules: sshd brute force is 5712 for unknown users and 5763 for existing ones.
-   - `rules_group` is a substring match.
-   - `level` means ≥ N, and covers hundreds of rules.
-   - Set a timeout well above the trigger rule's `ignore`.
-   - Use `location local` (`all` runs on every agent).
-   - Fill `<white_list>` first: the manager, jump hosts, scanners, monitoring, proxies.
-3. Download the manager's `ossec.conf` (`get /manager/configuration -p raw=true -o ossec.conf`). Add a new
-   `<ossec_config>` block at the end, then run `ar check new.conf --since 30d`. Show the user the impact
-   preview: alerts and IPs it would have acted on, internal addresses, alerts without `srcip`.
-4. Upload it (`put /manager/configuration`, octet-stream; the API refuses invalid files), validate,
-   and restart (a change). Pilot it on one agent with `defined-agent` first.
-5. Prove it on the pilot:
-   - Send synthetic lines from a TEST-NET IP.
-   - Check that the IP is in the host's firewall and in `ar history --srcip IP`.
-   - Check that it's unblocked after the timeout.
-6. Manual blocks: `ar run --agent ID --command firewall-drop --srcip IP` uses the configured timeout.
-   - It refuses allowlisted IPs, and needs `--yes` for internal or permanent blocks.
-   - The API can't unblock. Removing a block means running the script's `delete` on the host (§6).
-7. Tell the user that agent restarts (including `agent.conf` pushes and upgrades) lift every active
-   block.
+2. Design it with the user. Fill `<white_list>` first: the manager, jump hosts, scanners, monitoring, proxies.
+   Trigger on exact rule ids, including siblings (sshd brute force is 5712 **and** 5763). `rules_group` is a
+   substring match, and `level` means ≥ N. Use `location local`, and a timeout well above the rule's `ignore`.
+3. Download `ossec.conf` (`get /manager/configuration -p raw=true -o ossec.conf`), add a new
+   `<ossec_config>` block at the end, and run `ar check ossec.conf --since 30d`. Show the user the impact
+   preview: alerts and IPs it would have acted on, and internal addresses.
+4. Upload, validate and restart (a change). Pilot on one agent with `defined-agent` first.
+5. Prove it on the pilot with a TEST-NET IP: check the host's firewall for the block, `ar history --srcip IP`,
+   and the unblock after the timeout.
+6. Manual blocks: `ar run --agent ID --command firewall-drop --srcip IP`. The API can't unblock (§6).
+7. Tell the user that agent restarts, including `agent.conf` pushes and upgrades, lift every active block.
 
 ## Workflow I: enrollment, duplicate agents and manager upgrades
 
-Read `references/enrollment-and-upgrades.md`. An agent with a valid key falls back to enrolling
-(port 1515) after about 50 s without remoted (1514). If its registered name differs from its hostname
-and it has no `<agent_name>`, it becomes a new agent with a new ID.
-1. Diagnose with read-only calls:
-   - `enrollment log --since 24h`: authd decisions, bursts, and when authd and remoted started.
-   - `enrollment duplicates`: entries that look like the same host.
-   - `enrollment check`: which active agents would enroll under another name.
-   Present any explanation of why it happened as a hypothesis until it has been reproduced.
-2. Syntax: `<enrollment>` (with `<agent_name>`) goes inside `<client>`, in the **agent's own
-   `ossec.conf`**. It is rejected in `agent.conf`. No `<enrollment>` block means enabled, and no
-   `<agent_name>` means the OS hostname.
-3. Recover (a change, per host):
-   - Stop the agent.
-   - Pipe the original line into it: `enrollment key-line --agent OLD_ID | ssh HOST 'sudo sh -c "cat > /var/ossec/etc/client.keys"'`.
-     Never print a key.
-   - Start the agent and check the old ID is active.
-   - Only then delete the duplicate ID.
-4. Prevent it: an explicit `<agent_name>` equal to the registered name, password enrollment, or
-   enrollment disabled on registered agents (§5 has the trade-offs). Keep authd's
-   `<force><key_mismatch>` at yes: with no, authd deletes agents and gives their names new IDs.
-5. Before a manager upgrade or restart, follow §8: check, back up `client.keys`, keep the window
-   between authd and remoted short, then check `enrollment log` afterwards.
+Read `references/enrollment-and-upgrades.md`. An agent with a valid key enrolls again after about 50 s
+without remoted (1514). If its registered name differs from its hostname and it has no `<agent_name>`, it
+becomes a new agent with a new ID.
+1. Diagnose (read-only): `enrollment log --since 24h`, `enrollment duplicates`, `enrollment check`. Present any
+   explanation of why it happened as a hypothesis until it has been reproduced.
+2. Recover (a change, per host, §7): stop the agent, pipe the original key line into its `client.keys` with
+   `enrollment key-line`, start it, and check the old ID is active. **Only then** delete the duplicate.
+   Never print a key.
+3. Prevent it (§5). `<agent_name>` goes in the **agent's own `ossec.conf`**, not `agent.conf`. Keep authd's
+   `<force><key_mismatch>` at yes.
+4. Before a manager upgrade or restart, follow §8.
 
 ## Workflow J: hardening, health and backup
 

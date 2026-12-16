@@ -134,7 +134,7 @@ enabled: true
 status: experimental            # stable | experimental | test | deprecated | unsupported
 level: high                     # informational | low | medium | high | critical
 metadata:
-  title: "Acme VPN: authentication failure for {{ user.name }}"
+  title: "Acme VPN: authentication failure"
   description: Detects failed logins on the Acme VPN concentrator.
   author: Security Team
   date: "2026-12-11"
@@ -163,7 +163,9 @@ falsepositives: ["Users mistyping their password"]
   `|lt|lte|gt|gte`. Lists mean OR, `"*"` means the field exists. Matching is case-sensitive.
 - Conditions: `and`, `or`, `not`, parentheses, `1 of selection_*`, `all of selection_*`.
 - `event.original` is not searchable. Only the first 10,922 chars of `message` are matched.
-- `{{ field }}` placeholders work in `title`, `tags`, `mitre`, `compliance`, but never in `detection`.
+- `{{ field }}` placeholders work in `title`, `tags`, `mitre`, `compliance`, but never in `detection`. In a
+  `title` they create a different title per value, so keep titles fixed, and group or match findings by
+  `wazuh.rule.id`.
 - **Not supported** in rules: `if_sid`/`if_group` chains, `frequency`/`timeframe`, `same_*`/`different_*`,
   CDB lists (→ KVDB lookups in decoders), `time`/`weekday`, `noalert` (→ `enabled: false`), `overwrite`.
 - **Thresholds / brute force**: use an Indexer *Alerting* bucket-level monitor over

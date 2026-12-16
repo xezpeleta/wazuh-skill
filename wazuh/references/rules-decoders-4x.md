@@ -154,7 +154,7 @@ works directly in rules. Nested keys use dots. To scope a rule to JSON events, a
     <group>authentication_failed,pci_dss_10.2.4,pci_dss_10.2.5,gdpr_IV_35.7.d,</group>
   </rule>
 
-  <rule id="100112" level="10" frequency="8" timeframe="120" ignore="300">
+  <rule id="100112" level="10" frequency="8" timeframe="120" ignore="60">
     <if_matched_sid>100111</if_matched_sid>
     <same_srcip />
     <description>Acme VPN: brute force from $(srcip) (8 failures in 2 min).</description>
@@ -165,7 +165,8 @@ works directly in rules. Nested keys use dots. To scope a rule to JSON events, a
 ```
 
 Rule attributes: `id`, `level` (0–16, where 0 means never alert), `frequency` + `timeframe` (seconds),
-`ignore` (seconds to suppress after firing; keeps brute-force alerts from flooding), `maxsize`,
+`ignore` (seconds the rule stays silent after firing, **for every source, not just the one that fired**: a
+second attacker in that window raises no alert. Keep it short; stock rules use 60), `maxsize`,
 `noalert="1"`, `overwrite="yes"`.
 
 Matching options (all of them must match):

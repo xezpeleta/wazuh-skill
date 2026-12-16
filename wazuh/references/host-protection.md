@@ -12,7 +12,7 @@ tested on a live stack.
 3. Which Wazuh script blocks on this host?
 4. fail2ban
 5. CrowdSec
-6. Reduce the attack surface first
+6. What per-IP blocking misses
 7. Workflow
 
 ---
@@ -24,7 +24,6 @@ tested on a live stack.
 | **fail2ban** | Fast bans on one host, from its own logs. Works when the manager is down | Each host is alone: no shared view |
 | **CrowdSec** | Like fail2ban, plus shared reputation lists. Detection and blocking ("bouncers") are separate | Another service to run. Shares signals with its central service unless disabled |
 | **Wazuh active response** | Reacting to any Wazuh rule, including correlated ones, and acting on another host | Needs the agent connected and the manager up. An agent restart lifts its blocks |
-| **Firewall, VPN, key-only SSH** | Stopping the attempts before any log exists | Doesn't detect anything |
 
 **Recommended default:** fail2ban or CrowdSec blocks brute force locally. Wazuh collects those bans,
 correlates them across hosts, and uses active response only for what the local tool can't see. Use
@@ -44,9 +43,7 @@ Wazuh alone for blocking on hosts where you don't want another service.
   application log the real client address first, trusting the forwarded header only from the proxy.
 - **Don't turn one ban into a fleet-wide block** (`<location>all</location>`) without strict limits. A
   mistake, or a forged log line, then locks an address out everywhere.
-- **Log content is attacker-controlled.** Usernames and URLs can imitate other log lines. Anchor the
-  expressions that extract the IP.
-- **Keep a way in:** console access, or an allowlisted admin address, before enabling any blocking.
+- **Keep a way in** (console, or an allowlisted admin address) before enabling any blocking.
 
 ## 3. Which Wazuh script blocks on this host?
 
@@ -112,10 +109,6 @@ dbpurgeage = 8d
 - For published container ports, the jail needs `chain = DOCKER-USER` (iptables actions); the default
   `INPUT` chain never sees that traffic.
 
-**Check:** `fail2ban-client -t` (config), `fail2ban-client status sshd` (bans), `fail2ban-regex
-<log> <filter>` (does the filter match?), and the firewall itself. To unban:
-`fail2ban-client set sshd unbanip IP`.
-
 **Send bans to Wazuh.** Collect `/var/log/fail2ban.log` with the `out_format` in `agent-config.md` §5,
 and use the decoder and rules in `rules-decoders-4x.md` §7.
 - Decoders found online match `[pid]: NOTICE [jail]` on the half-parsed line. They work until another
@@ -167,19 +160,11 @@ Change these parts of the published example:
 Detection alone blocks nothing: CrowdSec needs a **bouncer** installed. To replace fail2ban safely, run
 CrowdSec without a bouncer first, compare both for a while, then switch. Never leave both blocking.
 
-## 6. Reduce the attack surface first
+## 6. What per-IP blocking misses
 
-Blocking brute force treats a symptom. In order of value:
-1. Key-only SSH (`PasswordAuthentication no`, and `KbdInteractiveAuthentication no` unless it provides
-   MFA), and no root login. Confirm key access works in a second session before closing the first.
-2. Admin services reachable only through a VPN or from known addresses.
-3. Automatic security updates.
-4. MFA on anything with a web login.
-
-Wazuh can measure most of this: `sca failing --group G` shows which hosts miss which settings.
-
-A slow or distributed attack stays under every per-IP limit. Detect it with the cross-host monitors,
-and with success after failures (`rules-decoders-4x.md` §7).
+A slow or distributed attack stays under every per-IP limit. Detect it with the cross-host monitors
+(`monitors-and-retention.md` §5) and with success after failures (`rules-decoders-4x.md` §7).
+`sca failing --group G` shows which hosts still allow password or root logins.
 
 ## 7. Workflow
 
