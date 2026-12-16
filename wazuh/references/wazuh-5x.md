@@ -1,8 +1,9 @@
 # Wazuh 5.x: what changes and how to work with it
 
-> **Status (written Dec 2026):** the latest 5.x build is `v5.0.0-rc3` (pre-release, 4 Dec 2026).
-> No GA yet. Details below come from the official migration guides in `wazuh/wazuh/docs/guide/migration/`
-> plus the rc release notes. Where sources disagree, it is marked **[unverified]**. The installed
+> **Status (16 Dec 2026):** `v5.0.0` was released on 15 Dec 2026. Details below come from the official
+> 5.0 docs, the API specs and the migration guides in `wazuh/wazuh/docs/guide/migration/`. The decoder
+> and rule formats (§4, §5) were written against the release candidates. **Nothing here has been tested
+> on a 5.x stack.** Doubtful points are marked **[unverified]**. The installed
 > version always wins: when something here doesn't match the server's answer, believe the server
 > and tell the user.
 
@@ -14,6 +15,7 @@
 5. Rule format (Sigma YAML + Wazuh extensions)
 6. Migrating 4.x XML → 5.x
 7. Manager API differences and paths
+8. Active response
 
 ---
 
@@ -33,9 +35,10 @@ not evaluated), *Test* (loaded for logtest), *Custom* (live). Promotion path: Dr
 ## 2. Detecting 5.x and connecting
 
 - `wazuh_api.py info` → `major_version: 5`. Also, `/var/ossec` no longer exists. The config lives in
-  `/etc/wazuh-manager/` (install root reported as `/var/wazuh-manager` **[unverified]**).
-- The manager API's default port isn't stated in the 5.x sources. Use whatever `WAZUH_API_URL` the user
-  gives, and don't assume 55000.
+  `/etc/wazuh-manager/` and the install root is `/var/wazuh-manager`. (Agents still use `/var/ossec`.)
+- The manager API still listens on 55000 by default, on the **master node only**.
+- `wazuh_api.py` commands for 4.x (`upload`, `download`, `audit`, `logtest`, `sca`, `ar`, `enrollment`)
+  stop with an explanation on 5.x. `info`, `get`, `indexer` and `agentconf` still apply.
 - Custom rules/decoders go through the **Indexer** (`WAZUH_INDEXER_URL`, usually `:9200`, basic auth).
   Use `wazuh_api.py indexer ...`.
 - Credentials generated at install: `/etc/wazuh-indexer/export/credentials.env`
@@ -57,7 +60,10 @@ point at a file that actually exists, or convert it inline:
 3. **Create rules**: `POST /_plugins/_content_manager/rules` with body
    `{"integration": "<uuid>", "resource": { ...rule YAML as JSON... }}` → `{"message": "<rule-uuid>", "status": 201}`.
    Creation fails on any field in `detection` that isn't a known WCS field.
-4. **Promote to Test**: `GET` then `POST /_plugins/_content_manager/promote` **[body unverified: inspect the GET response first]**.
+4. **Promote to Test**: preview with `GET /_plugins/_content_manager/promote?space=draft`, show the user
+   the changes, then `POST /_plugins/_content_manager/promote` with `{"space": "draft", "changes": {...}}`,
+   using the `changes` from the preview. `space` is the **source**. A promotion also removes from the
+   target whatever is no longer in the source.
 5. **Logtest**:
    ```bash
    wazuh_api.py indexer POST /_plugins/_content_manager/logtest --data '{
@@ -66,13 +72,21 @@ point at a file that actually exists, or convert it inline:
      "event": "Dec 10 10:00:00 host sshd[123]: Failed password for root from 1.2.3.4 port 22 ssh2"}'
    ```
    Read `message.normalization.output` (decoded WCS fields) and `message.normalization.error.message`.
-   Detection results appear under `message.detection.matches` / `rules_matched`. Possible split endpoints
-   `.../logtest/normalization` and `.../logtest/detection` exist **[unverified]**.
+   Detection results appear under `message.detection.matches` / `rules_matched`. Without
+   `integration`, only decoding runs. `.../logtest/normalization` and `.../logtest/detection` run each
+   half separately.
    `trace_level`: `NONE`, `ASSET_ONLY`, `ALL`. Use `ALL` when a decoder silently doesn't match.
    A standard integration has to be *enabled* to decode anything, and most ship disabled.
-6. **Promote to Custom** to go live.
+6. **Promote to Custom** (`"space": "test"`). Decoders become active.
+7. **Create a detector** that includes the rules. **A rule produces no findings until a detector in the
+   custom space runs it**, and promotion doesn't create one. In the dashboard: *Ruleset management >
+   Detectors*. Then prove it with a real event.
 
-The 4.x manager `/logtest`, `/rules` and `/decoders` endpoints are reported as removed **[unverified, third-party]**.
+**Silencing a standard rule:** standard content is read-only. Stop its standard detector and right away
+create a custom one with the same index and integration, leaving out that rule. Events indexed while
+no detector runs are never evaluated.
+
+The 4.x manager `/logtest`, `/rules`, `/decoders` and `/lists` endpoints were removed.
 The dashboard also has a UI for this.
 
 ## 4. Decoder format (Engine YAML)
@@ -161,7 +175,23 @@ falsepositives: ["Users mistyping their password"]
 
 ## 6. Migrating 4.x XML → 5.x
 
-There is no converter, so every rule is rewritten by hand. Translate each rule's *intent*:
+**For a whole deployment, use the official tool**, `wazuh-migrate.sh`
+(<https://documentation.wazuh.com/current/migration-guide/index.html>). It starts from any 4.14 version:
+upgrade older ones to 4.14 first.
+- `export` runs on the 4.14 manager, `import` on the new 5.0 one. **The export stops the 4.x manager and
+  Filebeat**, and events produced meanwhile are lost. It's the user's decision, with a maintenance window
+  and a tested backup.
+- It carries agents, groups, users, settings, dashboards, alerts and archives, and **converts custom
+  rules, decoders and CDB lists**.
+- Read `/root/wazuh-migrate/import/report.md` and `reports/ruleset-report.md`. Rules it couldn't convert
+  have steps in `reports/recipes/rule-<ID>.md`. **A `frequency` rule raises nothing until you create the
+  Alerting monitor its recipe names.**
+- Active responses must be recreated by hand (§8).
+- Prefer new hosts: 4.x stays intact for rolling back. Rolling back is simple only while the agents
+  are still on 4.x.
+- Verify the tool's checksum, and treat the export file as a secret: it holds the agent keys.
+
+**For a few rules, or to review the tool's output**, translate each rule's *intent* by hand:
 
 | 4.x | 5.x |
 |---|---|
@@ -181,9 +211,47 @@ rules against those paths.
 
 ## 7. Manager API & paths (5.x)
 
-- New in rc notes: `GET /cluster/{node_id}/daemons/stats` (Engine metrics), `POST|GET|DELETE /agents/enrollment-tokens`,
-  `PUT /agents/scan/vulnerability`, `GET /cluster/local/config`, `PUT /active-response`.
-- Agents talk HTTPS to the manager (enrollment on **1517**, `POST /enroll` with an enrollment token).
-- Agent-management endpoints (`/agents`, groups, restart) are broadly kept. Probe with `wazuh_api.py get ...` and
-  read the error before assuming an endpoint exists.
+From the 5.0.0 API spec:
+
+| 4.x | 5.0.0 |
+|---|---|
+| `/manager/info`, `/status`, `/logs`, `/configuration` | `/cluster/{node_id}/...`; validation is `/cluster/configuration/validation` |
+| `PUT /manager/restart` | `PUT /cluster/restart`, or `/cluster/reload` |
+| `/manager/daemons/stats` | `/cluster/{node_id}/daemons/stats?daemons_list=wazuh-manager-analysisd` |
+| `/rules`, `/decoders`, `/lists`, `/logtest` | Removed: Content Manager API (§3) |
+| `/syscheck`, `/sca`, `/syscollector`, `/rootcheck` | Removed: state is in the indexer (`wazuh-states-*`) |
+| `PUT /active-response` | Removed, with no replacement (§8) |
+| `/agents`, `/groups`, `/security`, `/mitre` | Kept. `GET /agents` no longer has `node_name` (HTTP 400 if used) |
+
+- New: `POST|GET|DELETE /agents/enrollment-tokens`, `PUT /agents/scan/vulnerability`.
+- Every installation is a cluster node. Use `GET /cluster/nodes` for the node id.
+- 5.x agents use HTTPS on **1517** for everything, and enroll with a token. 4.x agents can still connect
+  on 1514 and 1515; close those once every agent is upgraded.
+- The manager no longer monitors its own host as agent 000: install an agent on it.
+- Reading the cluster key or enrollment password in clear needs `cluster:read_secrets`.
 - Paths: `/etc/wazuh-manager/` (`local.env`, `export/credentials.env`, `certs/`). Clustering is on by default.
+
+## 8. Active response
+
+The 4.x `<command>` and `<active-response>` blocks have no equivalent, and leaving one in the **manager's**
+config stops it from starting. A response is now two objects, both created in the dashboard with no restart:
+
+1. **The response** (*Explore > Active Responses*): executable, location (`local`, `defined-agent`, `all`),
+   and stateful (undone after a timeout, 180 s by default) or stateless.
+2. **The trigger** (*Explore > Alerting*): a monitor of type **Active Response** on a
+   `wazuh-findings-v5-*` index, running every 60 s or less.
+
+- Match on `wazuh.rule.id`, now a UUID. Titles often contain event data, such as the user name.
+- **Each finding is evaluated alone**, so "block after N failures" isn't a direct translation. Blocking on
+  a single failed login would lock out people who mistype: don't migrate 5712/5763 responses that way.
+  Consider fail2ban or CrowdSec for it (`host-protection.md`).
+- `block-ip` replaces `firewall-drop`, `firewalld-drop`, `host-deny`, `route-null` and `netsh`. On Linux it
+  tries firewalld, iptables, `/etc/hosts.deny`, then a null route.
+- The allowlist moves to each **agent's** `ossec.conf`: `<active-response><allowlist>`, one IP or CIDR per
+  tag. Set it up **before** enabling a response: the manager's `<white_list>` is gone.
+  `<repeated_offenders>` stays in the same block.
+- Custom scripts must be rewritten: `enable`/`disable` instead of `add`/`delete`, and event fields such as
+  `source.ip` at the top level.
+- 4.x agents never receive responses from a 5.x manager.
+- `wazuh-active-responses` records what was **requested**. Only the agent's `active-responses.log` shows
+  what ran.

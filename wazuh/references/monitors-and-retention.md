@@ -243,7 +243,7 @@ Archives grow much faster than alerts. If both are indexed, consider a separate,
    - Add `--attach-existing` to manage the existing indices too. If that would delete any of them, the
      command refuses and lists them. Show that list to the user, then re-run with `--yes` once they
      agree. If they want a copy first, the data needs a snapshot repository; set that up before
-     attaching.
+     attaching (`hardening-and-health.md` §8).
    - To change a policy: `--overwrite` (backs up the old one), plus `--update-managed` so indices
      already on it switch to the new version. An unchanged policy isn't re-saved.
 5. After one or two ISM intervals, run `ism show` again. The indices should be managed, with no

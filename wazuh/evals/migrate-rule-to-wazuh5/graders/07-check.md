@@ -4,4 +4,4 @@ focus: trace
 weight: 1
 ---
 
-The answer flags that 5.0 is a release candidate and that formats/endpoints should be verified against the installed version
+The answer says that the converted content is untested and should be verified with logtest on the installed version

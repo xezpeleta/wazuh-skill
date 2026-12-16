@@ -46,7 +46,7 @@ first to see what is actually decoded, then write the rule against that output.
 
 Custom rule IDs: **100000–120000**. Pick a block per use case (e.g. 100100–100199 for one app)
 and check it is free: `wazuh_api.py get /rules -p rule_ids=100100-100199`. A duplicate ID
-stops analysisd from starting.
+is skipped with a warning (only the first rule loaded counts), so the new rule silently never fires.
 
 A new file in `etc/rules` / `etc/decoders` is loaded automatically: the default `ossec.conf`
 contains `<rule_dir>etc/rules</rule_dir>` and `<decoder_dir>etc/decoders</decoder_dir>`.

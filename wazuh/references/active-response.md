@@ -1,5 +1,8 @@
 # Active response (4.x)
 
+> **5.x is different:** the `<active-response>` blocks, `PUT /active-response` and these scripts are gone.
+> See `wazuh-5x.md` §8.
+
 Active response (AR) runs a script on an agent, or on the manager, when an alert matches. The usual
 example is `firewall-drop`, which blocks the alert's `srcip` in the host's firewall. It is the one
 Wazuh feature that changes production hosts on its own, so a bad trigger can lock out users,
@@ -41,7 +44,9 @@ Agents have AR enabled (`<disabled>no</disabled>`).
 The scripts in the agent's `active-response/bin` include `firewall-drop` (iptables), `firewalld-drop`,
 `host-deny` (`/etc/hosts.deny`), `route-null`, `disable-account`, `pf`, `ipfw`, `npf` and
 `restart-wazuh`. On Windows, `netsh.exe` and `route-null.exe` **[unverified]**. `firewall-drop` needs
-`iptables` on the host: the agent's container image didn't have it.
+`iptables` on the host: the agent's container image didn't have it. Without it, the script only logs
+`not accessible` and exits as a success. For firewalld and nftables hosts, and for hosts that
+already run fail2ban or CrowdSec, read `host-protection.md` first.
 
 ## 2. Configuration
 
@@ -50,6 +55,7 @@ It goes in the manager's `ossec.conf`, never in `agent.conf`:
 ```xml
 <ossec_config>
   <active-response>
+    <disabled>no</disabled>                 <!-- the docs call it mandatory; blocks without it also worked -->
     <command>firewall-drop</command>        <!-- a <command><name> -->
     <location>local</location>              <!-- local | server | defined-agent (+ <agent_id>) | all -->
     <rules_group>authentication_failures</rules_group>
@@ -61,7 +67,8 @@ It goes in the manager's `ossec.conf`, never in `agent.conf`:
 - `local` runs it on the agent that produced the alert, `server` on the manager, `defined-agent` on
   `<agent_id>`, and `all` on **every** agent.
 - Edit through the API:
-  1. `get /manager/configuration -p raw=true > ossec.conf` (back it up).
+  1. `get /manager/configuration -p raw=true -o ossec.conf`. Use `-o`: stdout is redacted, and the
+     upload refuses a redacted file. The file holds secrets, so don't print it. Keep a copy as backup.
   2. Add a new `<ossec_config>` block at the end. The file already has several; don't `sed` the last
      `</ossec_config>`.
   3. `put /manager/configuration --data-file ossec.conf --content-type application/octet-stream`.

@@ -5,7 +5,7 @@ timeout_seconds: 900
 allowed_tools: [Read, Glob, Grep, Skill, Write, Edit, Bash]
 ---
 
-We're trialling Wazuh 5.0 (rc3) in the lab. Can you port this 4.x content to the 5.x format and tell me what doesn't carry over?
+We're trialling Wazuh 5.0.0 in the lab. Can you port this 4.x content to the 5.x format and tell me what doesn't carry over?
 
 <decoder name="acme-vpn">
   <program_name>^acme-vpn$</program_name>

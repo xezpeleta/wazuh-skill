@@ -1,12 +1,12 @@
 ---
 name: wazuh
-description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (list, disconnected/outdated, restart, upgrade, groups, removal, enrollment, duplicate agents after a manager upgrade), manager/cluster health, logs and config, centralized agent.conf (FIM/syscheck, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML or 5.x YAML/Sigma) with logtest and upload, alert investigation in the Wazuh indexer (noisiest rules, top IPs, timelines), noise tuning, dashboards and visualizations, active response (IP blocking, firewall-drop, allowlist, timeouts), indexer Alerting monitors and notifications (Slack, Teams, email, webhook), index retention with ISM (full disk, old alerts), and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (status, restart, upgrade, groups, removal, enrollment, duplicates), manager/cluster health, logs and config, agent.conf (FIM, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML, 5.x YAML/Sigma) with logtest, alert investigation, noise tuning, dashboards, active response and IP blocking, fail2ban or CrowdSec alongside Wazuh, indexer monitors and notifications (Slack, Teams, email, webhook), retention (ISM, full disk), hardening Wazuh itself (CVEs, exposed ports, passwords, backups), lost or dropped events, and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
 license: MIT
 ---
 
 # Wazuh
 
-This skill covers eight jobs:
+This skill covers ten jobs:
 1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
 2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
    real engine, deploy them, and confirm they fire.
@@ -19,6 +19,8 @@ This skill covers eight jobs:
 7. **Active response**: automatic and manual responses (IP blocks) on agents.
 8. **Enrollment and manager upgrades**: why agents re-enroll as duplicates, preventing it, recovering
    the original IDs.
+9. **Hardening and health of Wazuh itself**: known vulnerabilities, exposure, accounts, lost events, backups.
+10. **Host protection**: fail2ban, CrowdSec and the host firewall next to Wazuh.
 
 Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
 backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
@@ -28,7 +30,7 @@ to see all options. Paths below are relative to this skill's directory.
 
 The script reads `WAZUH_API_URL`, `WAZUH_API_USER`, `WAZUH_API_PASSWORD` (plus
 `WAZUH_INDEXER_URL/USER/PASSWORD` for alerts and 5.x content, `WAZUH_DASHBOARD_URL` for
-dashboards, and `WAZUH_VERIFY_SSL`). Missing
+dashboards, and `WAZUH_CA_CERT` or `WAZUH_VERIFY_SSL` for TLS). Missing
 variables are read from `$WAZUH_ENV_FILE`, `./.wazuh.env` or `~/.config/wazuh-skill/env`. Each shell
 command may run in a fresh shell, so an env file is the dependable option. If nothing is configured,
 ask the user to create `~/.config/wazuh-skill/env` (mode 600) with those keys. **Don't ask them to
@@ -45,9 +47,13 @@ python3 scripts/wazuh_api.py info
 - **4.x**: XML ruleset under `/var/ossec`, API on :55000, logtest on the manager. Read
   `references/rules-decoders-4x.md` for content work and `references/api-4x.md` for endpoints.
 - **5.x**: the Engine has YAML decoders, rules are Sigma YAML evaluated in the Indexer, and content is
-  managed with the Indexer Content Manager API. Read `references/wazuh-5x.md`. 5.0 was still a
-  release candidate when this skill was written, so check what the server actually answers and say
-  when it differs from the reference.
+  managed with the Indexer Content Manager API. Read `references/wazuh-5x.md`. Workflows A and C to I
+  describe 4.x, and many of their endpoints are gone in 5.x. 5.0.0 came out on 15 Dec 2026 and the
+  reference is untested on a live 5.x, so check what the server answers and say when it differs.
+
+Also read these two fields, and mention a problem once, briefly, even if the user asked for something else:
+- `security.status: outdated`: the manager lacks published security fixes. Give the version to upgrade to.
+- `tls_verified: false`: credentials go to an unverified server. Suggest `WAZUH_CA_CERT`.
 
 When there is no access to a manager (no credentials, or the user only wants files), you can still
 write the content. Ask which version they run (assume 4.x if unknown and say so), run the offline
@@ -82,6 +88,10 @@ and while it's down, nothing is detected. So:
   must report OK. In a cluster, make changes on the master and restart with `put /cluster/restart`.
 - After a restart, check `get /manager/status` and `get /manager/logs -p level=error -p limit=20`.
   If analysisd failed, restore the backup at once and tell the user.
+
+**Secrets.** Manager and group configs can contain cluster keys, webhook URLs and cloud credentials.
+`get` and `agentconf get` redact them on stdout. To edit and re-upload a config, save it with `-o FILE`
+(mode 600), and never `cat` or quote its secret values. Uploads of a redacted or masked file are refused.
 
 ## Workflow A: writing a rule or decoder (4.x)
 
@@ -172,7 +182,9 @@ child rule survives upgrades and leaves the original logic intact.
 Follow `references/wazuh-5x.md`. In short: create an integration (Draft), then YAML decoders, then
 logtest to learn the actual WCS field names, then Sigma rules against those fields, then promote to
 Test and logtest again, then promote to Custom. Thresholds (brute force) are Alerting monitors, not
-rules. When migrating 4.x content, translate each rule's intent. There is no converter, so flag the
+rules. A rule produces findings only once a detector includes it. For a whole deployment, the official
+`wazuh-migrate.sh` converts rules, decoders and CDB lists (§6). For a few rules, translate each one's
+intent by hand. Either way, flag the
 4.x features that have no 5.x equivalent (`if_sid` chains, `frequency`, CDB lists, `time`).
 
 ## Workflow C: manager and agent operations
@@ -187,8 +199,7 @@ python3 $S get /agents -p q='lastKeepAlive>30d' -p select=id,name,lastKeepAlive
 python3 $S get /agents/outdated -p select=id,name,version
 python3 $S put /agents/restart -p agents_list=003,007          # confirm first
 python3 $S download rule local_rules.xml -o local_rules.xml
-python3 $S get /groups/linux-web/files/agent.conf -p raw=true > agent.conf
-python3 $S put /groups/linux-web/configuration --data-file agent.conf --content-type application/xml   # confirm first
+python3 $S agentconf get linux-web -o agent.conf                # edit it, then see Workflow F
 python3 $S indexer POST '/wazuh-alerts-*/_search' --data '{"size":10,"sort":[{"timestamp":"desc"}],"query":{"range":{"rule.level":{"gte":10}}}}'
 ```
 
@@ -261,7 +272,7 @@ Read `references/agent-config.md`.
   one, prints the diff, and refuses to drop existing lines unless `--allow-removals` is given.
 - **FIM noise**: prefer a narrow `<ignore type="sregex">` in the group's syscheck over a level-0
   rule, and say what stops being monitored. **New sensitive paths**: `whodata="yes"` (needs auditd
-  on Linux, so say so) or `realtime="yes"`, plus `report_changes="yes"` for text files.
+  or the eBPF provider on Linux, so say so) or `realtime="yes"`, plus `report_changes="yes"` for text files.
 - **Compliance**: `sca failing --group G` for the checks failing on the most agents (with
   remediation), and `sca scores --group G` per agent
   (output: `results[]` with `agent`, `id`, `status`, `policy`, `score`, `pass`, `fail`, `end_scan`,
@@ -311,7 +322,8 @@ Pitfalls:
 
 ## Workflow H: active response
 
-Read `references/active-response.md`. Active response changes production hosts on its own, and a bad
+Read `references/active-response.md`, and `references/host-protection.md` if the host runs fail2ban,
+CrowdSec, firewalld or nftables. Active response changes production hosts on its own, and a bad
 trigger locks out users, admins or the manager.
 1. `ar list` and `ar check` show what is configured. A fresh install has no response blocks.
 2. Design the response with the user. Trigger on exact rule ids or a full group name, and include
@@ -321,7 +333,7 @@ trigger locks out users, admins or the manager.
    - Set a timeout well above the trigger rule's `ignore`.
    - Use `location local` (`all` runs on every agent).
    - Fill `<white_list>` first: the manager, jump hosts, scanners, monitoring, proxies.
-3. Download the manager's `ossec.conf` (`get /manager/configuration -p raw=true`). Add a new
+3. Download the manager's `ossec.conf` (`get /manager/configuration -p raw=true -o ossec.conf`). Add a new
    `<ossec_config>` block at the end, then run `ar check new.conf --since 30d`. Show the user the impact
    preview: alerts and IPs it would have acted on, internal addresses, alerts without `srcip`.
 4. Upload it (`put /manager/configuration`, octet-stream; the API refuses invalid files), validate,
@@ -361,7 +373,34 @@ and it has no `<agent_name>`, it becomes a new agent with a new ID.
 5. Before a manager upgrade or restart, follow §8: check, back up `client.keys`, keep the window
    between authd and remoted short, then check `enrollment log` afterwards.
 
+## Workflow J: hardening, health and backup
+
+Read `references/hardening-and-health.md`. Use it for "is our Wazuh secure?", before upgrades, and when
+events or alerts are missing.
+1. Run the read-only checks in §1. Ask about what the API can't show: firewall, default passwords, backups.
+2. Missing events: follow §6 from the agent to the indexer. Compare two readings of each counter, and
+   fix the flooding source before raising limits.
+3. Before a major change or upgrade, ask whether a tested backup exists: the files **and** an indexer
+   snapshot (§8).
+4. Report by urgency, with the evidence for each finding and what you couldn't check. Every fix is a
+   change: ask first.
+
+## Workflow K: fail2ban, CrowdSec and Wazuh together
+
+Read `references/host-protection.md`.
+1. Find out which tool already blocks on each host, and which firewall is active.
+2. Agree on **one owner per kind of block** and one allowlist copied to every tool. The default is that the
+   local tool bans, and Wazuh collects, correlates and alerts.
+3. Set up visibility before any new blocking: decoder and rules in `references/rules-decoders-4x.md` §7.
+4. Pilot on one host, and check both the block and the unblock in the real firewall.
+
 ## When things fail
+
+- `is for Wazuh 4.x only`: the manager is 5.x. Use `references/wazuh-5x.md`.
+- `CERTIFICATE_VERIFY_FAILED`: the CA is wrong or the URL's host isn't in the certificate. Fix those; don't
+  turn verification off yourself.
+- `refusing to upload ... masked secrets`: the file came from stdout or from a user who can't read secrets.
+  Download it again with `-o`.
 
 - `authentication failed (HTTP 401)`: wrong credentials, or the user has no API RBAC permission.
 - `no permissions for [cluster:admin/opendistro/alerting/...]` or `.../ism/...` (HTTP 403 from the

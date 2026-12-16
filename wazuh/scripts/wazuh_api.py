@@ -10,8 +10,9 @@ shell history or in the conversation:
   WAZUH_INDEXER_URL     e.g. https://wazuh-indexer.example:9200   (only for `indexer`)
   WAZUH_INDEXER_USER    default: admin
   WAZUH_INDEXER_PASSWORD
-  WAZUH_VERIFY_SSL      "true" to verify TLS certificates (default: false, Wazuh ships self-signed certs)
-  WAZUH_CA_CERT         optional CA bundle path (implies verification)
+  WAZUH_VERIFY_SSL      "true" to verify TLS certificates. Not verified by default (Wazuh ships self-signed
+                        certs), with a warning; set it to "false" to accept that explicitly
+  WAZUH_CA_CERT         optional CA bundle path (implies verification), e.g. a copy of Wazuh's root-ca.pem
 
 Variables that are not set are read from an env file: $WAZUH_ENV_FILE, ./.wazuh.env or
 ~/.config/wazuh-skill/env (KEY=VALUE per line, keep it chmod 600).
@@ -19,6 +20,8 @@ Variables that are not set are read from an env file: $WAZUH_ENV_FILE, ./.wazuh.
 Sub-commands (run with -h for details):
   info                         API/manager version, cluster mode, agent summary
   get|put|post|delete PATH     raw API call, e.g.  get /agents -p status=disconnected -p select=id,name
+                               (secrets in configuration responses are redacted on stdout; -o FILE saves the
+                               full response with mode 600)
   download KIND NAME           fetch a rule/decoder/list file as raw text   (KIND = rule|decoder|list)
   upload KIND FILE             upload a rule/decoder/list file: lints rules/decoders with check_ruleset.py
                                first, backs up the old file when overwriting
@@ -56,6 +59,11 @@ import urllib.parse
 import urllib.request
 
 KIND_PATH = {"rule": "/rules/files", "decoder": "/decoders/files", "list": "/lists/files"}
+# Advisories: https://github.com/wazuh/wazuh/security/advisories. Update these three together.
+ADVISORIES_CHECKED = "2026-12-16"
+MIN_SAFE_4X = (4, 14, 10)      # lowest 4.x with every fix published by that date
+LATEST_4X = "4.14.11"
+REDACTED = "REDACTED-BY-WAZUH-SKILL"
 TOKEN_CACHE_DIR = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "wazuh-skill"
 
 
@@ -98,9 +106,37 @@ def env(name, default=None, required=False):
     return val
 
 
+def write_private(path, data):
+    """Write str or bytes to a file only the current user can read (configs and backups hold secrets)."""
+    path = pathlib.Path(path)
+    data = data.encode() if isinstance(data, str) else data
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        if path.is_file():
+            os.fchmod(f.fileno(), 0o600)  # the file may have existed with a wider mode
+        f.write(data)
+
+
+def tls_verified():
+    return bool(os.environ.get("WAZUH_CA_CERT")) or \
+        os.environ.get("WAZUH_VERIFY_SSL", "false").lower() in ("1", "true", "yes")
+
+
+def warn_tls(url, seen=set()):
+    """Warn once per run when credentials go over unverified TLS and the user hasn't opted out."""
+    if seen or tls_verified() or os.environ.get("WAZUH_VERIFY_SSL") or not url.startswith("https:"):
+        return
+    if urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1"):
+        return
+    seen.add(1)
+    print("warning: TLS certificates are NOT verified, so credentials could be intercepted. Set "
+          "WAZUH_CA_CERT=/path/to/root-ca.pem (or WAZUH_VERIFY_SSL=true for a public CA). "
+          "WAZUH_VERIFY_SSL=false accepts the risk and hides this warning.", file=sys.stderr)
+
+
 def ssl_context():
     ca = os.environ.get("WAZUH_CA_CERT")
-    verify = os.environ.get("WAZUH_VERIFY_SSL", "false").lower() in ("1", "true", "yes")
+    verify = tls_verified()
     if ca:
         return ssl.create_default_context(cafile=ca)
     if verify:
@@ -113,6 +149,7 @@ def ssl_context():
 
 def http(method, url, headers=None, body=None, timeout=60):
     """Return (status, content_type, body_bytes). Never raises on HTTP errors."""
+    warn_tls(url)
     req = urllib.request.Request(url, data=body, method=method.upper(), headers=headers or {})
     try:
         with urllib.request.urlopen(req, context=ssl_context(), timeout=timeout) as resp:
@@ -162,8 +199,7 @@ class WazuhAPI:
         token = json.loads(body)["data"]["token"]
         TOKEN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(TOKEN_CACHE_DIR, 0o700)
-        self.cache.write_text(json.dumps({"token": token, "exp": jwt_exp(token)}))
-        os.chmod(self.cache, 0o600)
+        write_private(self.cache, json.dumps({"token": token, "exp": jwt_exp(token)}))
         return token
 
     # -- requests ---------------------------------------------------------
@@ -182,6 +218,57 @@ class WazuhAPI:
             if status != 401:
                 return status, ctype, data
         return status, ctype, data
+
+
+def require_4x(api, what):
+    """Stop with a clear message on 5.x, where the endpoints behind `what` no longer exist."""
+    s, _, d = api.request("GET", "/")
+    try:
+        version = json.loads(d)["data"]["api_version"]
+        major = int(version.lstrip("v").split(".")[0])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return  # can't tell: let the real call report its own error
+    if major >= 5:
+        die(f"`{what}` is for Wazuh 4.x only; this manager runs {version}, which replaced that API or "
+            "behaviour. See references/wazuh-5x.md for the 5.x way.")
+
+
+SECRET_NAME = re.compile(r"(?i)^(?!ssl_)(?:.*[._-])?(?:key|pass|passwd|password|secret|token|hook_url)$")
+SECRET_PATHS = re.compile(r"^/(?:manager/configuration(?:/|$)|cluster/(?:local/config|[^/]+/configuration(?:/|$))"
+                          r"|agents/[^/]+/(?:config/|key$)|groups/[^/]+/(?:files/|configuration$))")
+MASKED_VALUE = re.compile(r">\s*\*{4,}\s*<|" + REDACTED)
+
+
+def redact_text(text):
+    """Hide secret element values in ossec.conf / agent.conf XML, and passwords inside URLs."""
+    def sub(m):
+        return f"{m[1]}{REDACTED}{m[4]}" if SECRET_NAME.match(m[2]) and m[3].strip() else m[0]
+    text = re.sub(r"(<([\w.-]+)(?:\s[^<>]*)?>)([^<]*)(</\2\s*>)", sub, text)
+    return re.sub(r"(://[^/\s:@<>\"]+:)[^/\s@<>\"]+@", rf"\1{REDACTED}@", text)
+
+
+def redact_obj(obj):
+    if isinstance(obj, dict):
+        return {k: REDACTED if SECRET_NAME.match(k) and isinstance(v, str) and v else redact_obj(v)
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    return redact_text(obj) if isinstance(obj, str) else obj
+
+
+def redact_response(ctype, data):
+    if "json" in ctype:
+        try:
+            return json.dumps(redact_obj(json.loads(data))).encode()
+        except ValueError:
+            pass
+    return redact_text(data.decode(errors="replace")).encode()
+
+
+def refuse_masked(text, what):
+    if MASKED_VALUE.search(text):
+        die(f"refusing to upload {what}: it contains masked secrets (***** or {REDACTED}), which would replace "
+            "the real ones. Download it again with -o FILE, as a user allowed to read them, and redo the edit.")
 
 
 def parse_params(pairs):
@@ -227,9 +314,49 @@ def emit(status, ctype, data):
 
 def cmd_raw(args):
     api = WazuhAPI()
-    status, ctype, data = api.request(args.method, args.path, parse_params(args.param),
-                                      read_body(args), args.content_type)
+    body = read_body(args)
+    path = "/" + args.path.split("?")[0].strip("/")
+    secret = bool(SECRET_PATHS.match(path))
+    if args.method == "PUT" and secret and body:
+        refuse_masked(body.decode(errors="replace"), path)
+    status, ctype, data = api.request(args.method, args.path, parse_params(args.param), body, args.content_type)
+    if args.output and status < 400:
+        write_private(args.output, data)
+        print(f"saved the full response -> {args.output} (mode 600; it may contain secrets)", file=sys.stderr)
+        return 0
+    if args.method == "GET" and secret and status < 400:
+        shown = redact_response(ctype, data)
+        if REDACTED.encode() in shown:
+            print("note: secrets redacted. Commands and arguments may still contain some. To edit and re-upload "
+                  "this, save the original with -o FILE.", file=sys.stderr)
+        data = shown
     return emit(status, ctype, data)
+
+
+def version_tuple(v):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def security_status(version):
+    """Compare the manager's version with the published advisories (see ADVISORIES_CHECKED)."""
+    out = {"advisories_checked": ADVISORIES_CHECKED,
+           "advisories": "https://github.com/wazuh/wazuh/security/advisories"}
+    v = version_tuple(version)
+    if v is None:
+        out["status"] = "unknown version"
+    elif v[0] == 4 and v < MIN_SAFE_4X:
+        out["status"] = "outdated"
+        out["action"] = (f"{version} lacks published security fixes: upgrade to {LATEST_4X} or later "
+                         f"(minimum {'.'.join(map(str, MIN_SAFE_4X))}). Upgrade the agents too.")
+        if v[:2] == (4, 10):
+            out["note"] = "4.10.x gets some backported fixes; check each advisory."
+    elif v[0] == 4:
+        out["status"] = "no known advisory on that date"
+    else:
+        out["status"] = "check the advisories"
+        out["note"] = "5.x advisories aren't tracked here. GHSA-r3pp-6jmj-frmq (>= 5.0.0-beta5) listed no fixed version."
+    return out
 
 
 def cmd_info(args):
@@ -246,7 +373,10 @@ def cmd_info(args):
             out["major_version"] = None
     else:
         out["root_error"] = f"HTTP {s}"
-    for key, path in (("manager_info", "/manager/info"), ("cluster", "/cluster/status"),
+    out["security"] = security_status(out.get("api_version"))
+    out["tls_verified"] = tls_verified()
+    info_path = "/cluster/local/info" if (out.get("major_version") or 4) >= 5 else "/manager/info"
+    for key, path in (("manager_info", info_path), ("cluster", "/cluster/status"),
                       ("agents", "/agents/summary/status")):
         s, _, d = api.request("GET", path)
         if s == 200:
@@ -256,11 +386,14 @@ def cmd_info(args):
         else:
             out[key] = f"unavailable (HTTP {s})"
     print(json.dumps(out, indent=2, ensure_ascii=False))
+    if out["security"].get("action"):
+        print(f"warning: {out['security']['action']}", file=sys.stderr)
     return 0
 
 
 def cmd_download(args):
     api = WazuhAPI()
+    require_4x(api, "download")
     params = {"raw": "true"}
     if args.relative_dirname:
         params["relative_dirname"] = args.relative_dirname
@@ -268,7 +401,7 @@ def cmd_download(args):
     if s != 200:
         return emit(s, ctype, d)
     if args.output:
-        pathlib.Path(args.output).write_bytes(d)
+        write_private(args.output, d)
         print(f"saved {args.name} -> {args.output}", file=sys.stderr)
     else:
         sys.stdout.write(d.decode(errors="replace"))
@@ -371,6 +504,7 @@ def decoder_preflight(api, src_text, name, old_text):
 
 def cmd_upload(args):
     api = WazuhAPI()
+    require_4x(api, "upload")
     src = pathlib.Path(args.file)
     name = args.name or src.name
     if args.kind in ("rule", "decoder") and not args.no_check:
@@ -409,7 +543,7 @@ def cmd_upload(args):
             bdir = pathlib.Path(args.backup_dir)
             bdir.mkdir(parents=True, exist_ok=True)
             bpath = bdir / f"{name}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
-            bpath.write_bytes(old)
+            write_private(bpath, old)
             print(f"backup of current {name} -> {bpath}", file=sys.stderr)
     s, ctype, d = api.request("PUT", base, params, src.read_bytes(), "application/octet-stream")
     rc = emit(s, ctype, d)
@@ -448,6 +582,7 @@ def cmd_audit(args):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import check_ruleset
     api = WazuhAPI()
+    require_4x(api, "audit")
     outdir = pathlib.Path(args.output or f"wazuh-audit/{time.strftime('%Y%m%d-%H%M%S')}")
     paths = []
     for kind, rel in (("decoder", args.decoder_dir), ("rule", args.rule_dir)):
@@ -458,7 +593,7 @@ def cmd_audit(args):
                 die(f"could not download {rel}/{item['filename']} (HTTP {s})")
             dest = outdir / rel / item["filename"]
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(d)
+            write_private(dest, d)
             paths.append(str(dest))
     if not paths:
         die("no custom decoder or rule files found")
@@ -513,6 +648,7 @@ def summarize_logtest(data):
 
 def cmd_logtest(args):
     api = WazuhAPI()
+    require_4x(api, "logtest")
     events = list(args.event or [])
     if args.events_file:
         events += [l.rstrip("\n") for l in pathlib.Path(args.events_file).read_text().splitlines() if l.strip()]
@@ -911,10 +1047,13 @@ def cmd_agentconf(args):
         if s != 200:
             return emit(s, ctype, d)
         if args.output:
-            pathlib.Path(args.output).write_bytes(d)
+            write_private(args.output, d)
             print(f"saved {group} agent.conf -> {args.output}", file=sys.stderr)
         else:
-            sys.stdout.write(d.decode(errors="replace"))
+            shown = redact_text(d.decode(errors="replace"))
+            sys.stdout.write(shown)
+            if REDACTED in shown:
+                print("note: secrets redacted; use -o FILE to get a file you can edit and upload", file=sys.stderr)
         return 0
     if args.action == "status":
         s, ctype, d = api.request("GET", "/agents", {"group": group, "select": "id,name,status,group_config_status"})
@@ -927,6 +1066,7 @@ def cmd_agentconf(args):
     if not args.file:
         die("agentconf put GROUP FILE")
     new = pathlib.Path(args.file).read_text()
+    refuse_masked(new, args.file)
     errs, warns = check_agentconf(new)
     for w in warns:
         print(f"WARN   {w}", file=sys.stderr)
@@ -940,11 +1080,11 @@ def cmd_agentconf(args):
         bdir = pathlib.Path(args.backup_dir)
         bdir.mkdir(parents=True, exist_ok=True)
         bpath = bdir / f"agent.conf.{group}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
-        bpath.write_bytes(old)
+        write_private(bpath, old)
         print(f"backup of current {group} agent.conf -> {bpath}", file=sys.stderr)
         diff = list(difflib.unified_diff(old.decode(errors="replace").splitlines(), new.splitlines(),
                                          f"{group}/agent.conf (current)", f"{group}/agent.conf (new)", lineterm=""))
-        print("\n".join(diff) if diff else "(no changes)", file=sys.stderr)
+        print(redact_text("\n".join(diff)) if diff else "(no changes)", file=sys.stderr)
         if not diff:
             return 0
         removed = [l for l in diff if l.startswith("-") and not l.startswith("---") and l.strip("- ")]
@@ -975,6 +1115,7 @@ def target_agents(api, args):
 
 def cmd_sca(args):
     api = WazuhAPI()
+    require_4x(api, "sca")
     agents = target_agents(api, args)
     scores, failing, skipped = [], {}, []
     for a in agents:
@@ -1099,7 +1240,7 @@ def cmd_dashboard(args):
         if s != 200:
             return emit(s, ctype, d)
         if args.output:
-            pathlib.Path(args.output).write_bytes(d)
+            write_private(args.output, d)
             n = sum(1 for l in d.decode().splitlines() if l.strip() and '"exportedCount"' not in l)
             print(f"exported {n} object(s) -> {args.output}", file=sys.stderr)
         else:
@@ -1513,7 +1654,7 @@ def cmd_monitor(args):
             die(f"no monitor with id or name '{args.target}'")
         text = json.dumps(obj["monitor"], indent=2, ensure_ascii=False) + "\n"
         if args.output:
-            pathlib.Path(args.output).write_text(text)
+            write_private(args.output, text)
             print(f"saved monitor {mid} -> {args.output}", file=sys.stderr)
         else:
             sys.stdout.write(text)
@@ -1571,7 +1712,7 @@ def cmd_monitor(args):
             bdir.mkdir(parents=True, exist_ok=True)
             safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", mon["name"])
             bpath = bdir / f"monitor.{safe}.{time.strftime('%Y%m%d-%H%M%S')}.json"
-            bpath.write_text(json.dumps(old["monitor"], indent=2, ensure_ascii=False))
+            write_private(bpath, json.dumps(old["monitor"], indent=2, ensure_ascii=False))
             print(f"backup of current monitor -> {bpath}", file=sys.stderr)
             s, obj, err = indexer_json("PUT", f"/_plugins/_alerting/monitors/{mid}",
                                        {"if_seq_no": old["_seq_no"], "if_primary_term": old["_primary_term"]}, mon)
@@ -1857,7 +1998,7 @@ def cmd_ism(args):
         bdir = pathlib.Path(args.backup_dir)
         bdir.mkdir(parents=True, exist_ok=True)
         bpath = bdir / f"ism-policy.{pid}.{time.strftime('%Y%m%d-%H%M%S')}.json"
-        bpath.write_text(json.dumps(cur.get("policy"), indent=2, ensure_ascii=False))
+        write_private(bpath, json.dumps(cur.get("policy"), indent=2, ensure_ascii=False))
         print(f"backup of current policy -> {bpath}", file=sys.stderr)
         s, res, err = indexer_json("PUT", f"/_plugins/_ism/policies/{pid}",
                                    {"if_seq_no": cur["_seq_no"], "if_primary_term": cur["_primary_term"]},
@@ -1936,8 +2077,8 @@ def parse_ossec_conf(text):
         root = ET.fromstring(f"<root>{body}</root>")
     except ET.ParseError as e:
         line, col = e.position
-        ctx = body.splitlines()[line - 1].strip()[:160] if 0 < line <= len(body.splitlines()) else ""
-        die(f"cannot parse ossec.conf ({e}); the line, comments removed: {ctx!r}. Wazuh may still accept it: "
+        ctx = body.splitlines()[line - 1].strip() if 0 < line <= len(body.splitlines()) else ""
+        die(f"cannot parse ossec.conf ({e}); the line, comments removed: {redact_text(ctx)[:160]!r}. Wazuh may still accept it: "
             "check `get /manager/configuration/validation` before assuming it is broken")
     commands, blocks, white = {}, [], []
     for oc in root.findall("ossec_config"):
@@ -2136,6 +2277,7 @@ def cmd_ar(args):
               "scripts may log nothing. Confirm on the host before calling something blocked.", file=sys.stderr)
         return 0
     api = WazuhAPI()
+    require_4x(api, f"ar {a}")
     if a in ("list", "check"):
         if a == "check" and args.file:
             text = pathlib.Path(args.file).read_text()
@@ -2303,6 +2445,7 @@ def authd_force(api):
 
 def cmd_enrollment(args):
     api = WazuhAPI()
+    require_4x(api, "enrollment")
     a = args.action
     if a == "duplicates":
         groups = find_duplicates(all_agents(api))
@@ -2446,6 +2589,7 @@ def main():
         sp.add_argument("--data", help="request body (string, usually JSON)")
         sp.add_argument("--data-file", help="read request body from file")
         sp.add_argument("--content-type", help="body content type (default application/json)")
+        sp.add_argument("-o", "--output", help="save the full, unredacted response to a file (mode 600)")
         sp.set_defaults(fn=cmd_raw, method=m.upper())
 
     sp = sub.add_parser("download", help="fetch a rule/decoder/CDB list file")

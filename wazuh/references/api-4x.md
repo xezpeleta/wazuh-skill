@@ -1,5 +1,7 @@
 # Wazuh 4.x server API cheat-sheet
 
+> Many of these endpoints were removed in 5.0. See `wazuh-5x.md` §7.
+
 Base: `https://<manager>:55000`. JWT auth via `POST /security/user/authenticate` (basic auth). Tokens
 last 900 s by default; `wazuh_api.py` caches and refreshes them for you.
 Source: the official OpenAPI spec (`api/api/spec/spec.yaml` in wazuh/wazuh, v4.13). Older 4.x
@@ -61,6 +63,7 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 | Sync status | `GET /agents?q=group_config_status=not synced` |
 
 Writing agent.conf replaces the whole file, so always download it first, edit, then upload.
+Download: `wazuh_api.py agentconf get G -o agent.conf` (stdout is redacted).
 Wrapper: `wazuh_api.py put /groups/G/configuration --data-file agent.conf --content-type application/xml`.
 
 ## Manager / cluster
@@ -70,7 +73,7 @@ Wrapper: `wazuh_api.py put /groups/G/configuration --data-file agent.conf --cont
 | Version, install path, type | `GET /` · `GET /manager/info` |
 | Daemon status | `GET /manager/status` |
 | Logs | `GET /manager/logs?level=error&limit=50&search=...` (`tag=wazuh-authd` etc.; `limit` max 500, page with `offset`; current `ossec.log` only) · `GET /manager/logs/summary` |
-| ossec.conf (parsed / raw) | `GET /manager/configuration?section=ruleset` · `GET /manager/configuration?raw=true` |
+| ossec.conf (parsed / raw) | `GET /manager/configuration?section=ruleset` · `GET /manager/configuration?raw=true` (add `-o FILE` to edit it: stdout is redacted) |
 | Replace ossec.conf | `PUT /manager/configuration` (octet-stream, whole file: download first, back up) |
 | **Validate config** | `GET /manager/configuration/validation` (always run before a restart) |
 | Restart | `PUT /manager/restart` |

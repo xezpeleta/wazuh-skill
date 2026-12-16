@@ -14,7 +14,9 @@ It follows the open Agent Skills format (a `SKILL.md` with instructions, plus re
 - **Active response:** lints response blocks (trigger pitfalls, timeouts, allowlist) with a preview of what they would have blocked, runs manual blocks safely, and shows block/unblock history.
 - **Enrollment and manager upgrades:** explains why agents re-enroll as duplicates after a manager restart, flags at-risk agents, finds duplicates, summarizes authd's decisions, and restores an agent's original key without ever printing it.
 - **Agent configuration:** edits centralized `agent.conf` (FIM/syscheck, whodata, log collection) safely: lint, backup, diff and a guard against dropping existing settings. Also reports SCA/CIS results.
-- **Migration:** helps move 4.x rules to 5.x.
+- **Hardening and health:** flags manager versions with known vulnerabilities, and covers exposure, accounts, lost events, and backup and restore.
+- **Host protection:** how to run fail2ban or CrowdSec alongside Wazuh without duplicate blocking.
+- **Migration:** helps move 4.x rules to 5.x, and explains the official migration tool.
 
 The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
@@ -44,20 +46,25 @@ The scripts read their connection from environment variables, or from an env fil
 
 ```bash
 WAZUH_API_URL=https://wazuh-manager:55000
-WAZUH_API_USER=wazuh-wui
+WAZUH_API_USER=skill-readonly
 WAZUH_API_PASSWORD=...
 # optional: alert investigation, monitors, retention
 WAZUH_INDEXER_URL=https://wazuh-indexer:9200
-WAZUH_INDEXER_USER=admin
+WAZUH_INDEXER_USER=skill-readonly
 WAZUH_INDEXER_PASSWORD=...
 # optional: dashboards
 WAZUH_DASHBOARD_URL=https://wazuh-dashboard
-WAZUH_DASHBOARD_USER=admin
+WAZUH_DASHBOARD_USER=skill-readonly
 WAZUH_DASHBOARD_PASSWORD=...
-# TLS: WAZUH_VERIFY_SSL=false for self-signed lab setups, or WAZUH_CA_CERT=/path/to/ca.pem
+# TLS: the CA that signed your Wazuh certificates
+WAZUH_CA_CERT=/path/to/root-ca.pem
 ```
 
-Keep the file readable only by you (`chmod 600`). The agent never needs to see the passwords. Start with a read-only API user and check the connection:
+`skill-readonly` is an example: create a user with the built-in `readonly` API role, and an indexer user that can read `wazuh-*`. Avoid `wazuh`, `wazuh-wui` and the indexer's `admin`, which are administrators. For changes, keep a second env file with more permissions and select it with `WAZUH_ENV_FILE`.
+
+Without `WAZUH_CA_CERT` (or `WAZUH_VERIFY_SSL=true`), certificates aren't verified and the script warns. `WAZUH_VERIFY_SSL=false` accepts that, for lab setups.
+
+Keep the file readable only by you (`chmod 600`). The agent never needs to see the passwords. Check the connection:
 
 ```bash
 python3 wazuh/scripts/wazuh_api.py info
@@ -73,7 +80,8 @@ If your agent runs in a cloud sandbox, the scripts can only reach a manager that
 
 Used in production on Wazuh 4.14 (OpenSearch Dashboards 2.19). Since v0.4.0, each new behaviour the
 skill documents has been verified on a disposable Wazuh 4.14.10 Docker stack before it goes in
-(4.14.11 for the upgrade tests). Anything that couldn't be verified is marked **[unverified]** in
+(4.14.11 for the upgrade tests). The v0.9.0 additions are the exception: they come from official docs,
+source code and the mock, as the table shows. Anything that couldn't be verified is marked **[unverified]** in
 the references. Fixes are listed in the [releases](https://github.com/xezpeleta/wazuh-skill/releases).
 
 | Area | Status |
@@ -92,7 +100,9 @@ the references. Fixes are listed in the [releases](https://github.com/xezpeleta/
 | Agent removal (`delete /agents`) | Tested in production (duplicate-agent cleanup); `status` is required, else HTTP 400 |
 | Agent restart and upgrade through the API | Tested against the mock only |
 | Dashboard multi-tenancy | Not tested yet |
-| Wazuh 5.x content | Written against the 5.0 release candidate, not tested on a 5.x stack; may change |
+| Version check, secret redaction, 5.x guards | Tested against the mock only |
+| Hardening and health, host protection | Written from the official docs, source and advisories (Dec 2026); not tested on a live stack, except the fail2ban decoder |
+| Wazuh 5.x content | Updated from the 5.0.0 docs and API spec; not tested on a 5.x stack |
 
 Issues and pull requests are welcome, especially reports from other Wazuh versions.
 

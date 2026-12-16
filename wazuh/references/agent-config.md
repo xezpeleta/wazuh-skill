@@ -43,6 +43,7 @@ python3 $S agentconf status db                     # 5. watch agents sync
 - `put` replaces the **whole** file, so keep everything that was there. It refuses a file that drops
   existing lines unless `--allow-removals` is given. Use that flag only when the user asked to
   remove something, and show the diff.
+- `agentconf get` without `-o` redacts secrets, so it's only for reading. `put` refuses a redacted file.
 - The backup lands in `./wazuh-backups/agent.conf.<group>.<timestamp>.bak`. Mention its path.
 - To verify the result on a specific agent once it has synced, run
   `get /agents/ID/config/syscheck/syscheck` (live config as the agent reports it) and check that
@@ -91,7 +92,7 @@ active-response block on them.
   <!-- monitor a directory in real time and keep text diffs -->
   <directories realtime="yes" report_changes="yes">/etc/payroll</directories>
 
-  <!-- who-data: records the user and process behind each change (Linux needs auditd; Windows uses SACLs) -->
+  <!-- who-data: records the user and process behind each change (Linux: auditd or eBPF, see below; Windows uses SACLs) -->
   <directories whodata="yes">/etc/sudoers.d,/etc/ssh</directories>
 
   <!-- exclude churn: exact path, or a regex with type="sregex" -->
@@ -110,9 +111,17 @@ active-response block on them.
   `check_sum`, `check_size`, `check_owner`, `check_group`, `check_perm`, `check_mtime`, `check_inode`,
   `restrict` (regex of files inside the directory to watch), `tags`, `recursion_level`,
   `follow_symbolic_link`, `diff_size_limit`.
-- `whodata` already implies real-time; don't set both. On Linux the agent needs `auditd`
-  installed and running. Mention that when adding whodata, because without auditd it falls back to
-  real-time with no user information.
+- `whodata` already implies real-time; don't set both. On Linux there are two
+  providers:
+  - `audit` (the default) needs `auditd` installed and running. Mention that when adding whodata,
+    because without auditd it falls back to real-time with no user information.
+  - `ebpf` needs no auditd, but a kernel with BPF ring buffer and BTF (5.8+, or a backport such as RHEL
+    8.10). Enable it with `<whodata><provider>ebpf</provider></whodata>` inside `<syscheck>`. It applies
+    to every whodata directory. If its health check fails, the agent logs 6959 and uses `audit`
+    instead. From the 4.14 docs **[unverified]**. Releases up to 4.14.11 fixed wrong users and missed
+    events in this mode, so use a recent agent. Process names are short (`bash`, not `/usr/bin/bash`).
+- `report_changes` before 4.14.10 follows symlinks (CVE-2026-147489), so a user who can write in the
+  directory could expose root's files. Upgrade the agent first, and use it only where needed.
 - Silencing noisy directories is better done with `<ignore>` here than with a level-0 rule. The
   files then aren't hashed or sent at all, which saves agent CPU and manager events.
 - Ignoring a path stops alerts for every change in it. Keep the regex as narrow as the noise (cache
@@ -144,8 +153,9 @@ active-response block on them.
   <frequency>3600</frequency>
 </localfile>
 ```
-`command`/`full_command` only run when the agent allows remote commands
-(`logcollector.remote_commands=1` in the agent's `local_internal_options.conf`), so say so.
+In `agent.conf`, `command`/`full_command` only run when the agent allows remote commands
+(`logcollector.remote_commands=1` in the agent's `local_internal_options.conf`), so say so. That lets
+the manager run anything as root there. The same block in the agent's own `ossec.conf` doesn't need it.
 
 **Give a log a real syslog header with `out_format`.** Use this when an application log has its
 own header that looks like syslog (`2026-12-11 23:31:43,041 fail2ban.actions [813551]: ...`), so

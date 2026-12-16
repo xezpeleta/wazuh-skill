@@ -345,7 +345,7 @@ def main(paths):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
-        sys.exit(1)
+        sys.exit(0 if len(sys.argv) > 1 else 1)
     sys.exit(main(sys.argv[1:]))

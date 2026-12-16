@@ -33,6 +33,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 API_USER, API_PASS = "wazuh", "mock-api-pass"
 IDX_USER, IDX_PASS = "admin", "mock-indexer-pass"
 MANAGER_VERSION = "v4.12.0"
+OSSEC_CONF = """<ossec_config>
+  <global><white_list>127.0.0.1</white_list></global>
+  <cluster><name>wazuh</name><key>FAKE-cluster-key</key></cluster>
+  <integration><name>slack</name><hook_url>https://hooks.example/FAKE-hook</hook_url></integration>
+</ossec_config>
+"""
 UTC = dt.timezone.utc
 NOW = dt.datetime.now(UTC)
 LOCK = threading.Lock()
@@ -933,9 +939,22 @@ class APIHandler(Base):
             return self.send(200, {"data": {"title": "Wazuh API REST", "api_version": MANAGER_VERSION.lstrip("v"),
                                             "revision": "41200", "license_name": "GPL 2.0",
                                             "hostname": "wazuh-manager", "timestamp": iso(NOW)}, "error": 0})
+        if int(MANAGER_VERSION.lstrip("v").split(".")[0]) >= 5 and re.match(
+                r"/(manager|rules|decoders|lists|logtest|sca|syscheck|active-response)(/|$)", r):
+            return self.send(404, {"title": "Not Found", "detail": "404: Not Found"})  # removed in 5.0
         if r == "/manager/info":
             return self.send(200, envelope([{"path": "/var/ossec", "version": MANAGER_VERSION, "type": "server",
                                              "name": "wazuh-manager", "cluster": {"enabled": "no"}}]))
+        if r == "/cluster/local/info":
+            return self.send(200, envelope([{"node": "node01", "version": MANAGER_VERSION}]))
+        if r == "/manager/configuration":
+            global OSSEC_CONF
+            if method == "PUT":
+                OSSEC_CONF = self.body.decode(errors="replace")
+                return self.send(200, envelope(["manager"], msg="Configuration was successfully updated"))
+            if qs.get("raw") == "true":
+                return self.send(200, OSSEC_CONF, "application/xml")
+            return self.send(200, envelope([{"cluster": {"name": "wazuh", "key": "FAKE-cluster-key"}}]))
         if r == "/manager/status":
             return self.send(200, envelope([{d: "running" for d in (
                 "wazuh-analysisd", "wazuh-remoted", "wazuh-db", "wazuh-modulesd", "wazuh-apid", "wazuh-authd",
@@ -1495,14 +1514,16 @@ class DashboardHandler(Base):
 
 
 def main():
-    global S
+    global S, MANAGER_VERSION
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state-dir", required=True)
     ap.add_argument("--api-port", type=int, default=55000)
     ap.add_argument("--indexer-port", type=int, default=9200)
     ap.add_argument("--dashboard-port", type=int, default=5601)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--manager-version", default=MANAGER_VERSION, help="e.g. v5.0.0")
     a = ap.parse_args()
+    MANAGER_VERSION = a.manager_version
     S = State(os.path.abspath(a.state_dir), a.seed)
     with open(os.path.join(S.dir, "wazuh.env"), "w") as f:
         f.write(f"WAZUH_API_URL=http://127.0.0.1:{a.api_port}\nWAZUH_API_USER={API_USER}\n"
