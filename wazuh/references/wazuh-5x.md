@@ -188,7 +188,12 @@ upgrade older ones to 4.14 first.
 - Read `/root/wazuh-migrate/import/report.md` and `reports/ruleset-report.md`. Rules it couldn't convert
   have steps in `reports/recipes/rule-<ID>.md`. **A `frequency` rule raises nothing until you create the
   Alerting monitor its recipe names.**
-- Active responses must be recreated by hand (§8).
+- **Not converted, per the docs:** custom rules that build on a 4.x default rule with `if_sid` (and so their
+  children), active responses (§8), email alerts and reports, integrations, syslog input and output, and
+  modules that ran on the manager (`command`, `aws-s3`, `docker-listener`), which now run only on agents.
+  Count these before estimating the work: they can be a large share of a tuned ruleset.
+- **Server OS:** Ubuntu 24.04/26.04, RHEL 9/10 or Amazon Linux 2023. Debian isn't listed, so a 4.14 server on
+  Debian needs a new host. All-in-one sizing: 4 vCPU/8 GB up to 25 agents, 8 vCPU/16 GB for 26–50.
 - Prefer new hosts: 4.x stays intact for rolling back. Rolling back is simple only while the agents
   are still on 4.x.
 - Verify the tool's checksum, and treat the export file as a secret: it holds the agent keys.

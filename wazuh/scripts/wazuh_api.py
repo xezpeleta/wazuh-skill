@@ -233,7 +233,7 @@ def require_4x(api, what):
             "behaviour. See references/wazuh-5x.md for the 5.x way.")
 
 
-SECRET_NAME = re.compile(r"(?i)^(?!ssl_)(?:.*[._-])?(?:key|pass|passwd|password|secret|token|hook_url)$")
+SECRET_NAME = re.compile(r"(?i)^(?!ssl_|use_)(?:.*[._-])?(?:key|pass|passwd|password|secret|token|hook_url)$")
 SECRET_PATHS = re.compile(r"^/(?:manager/configuration(?:/|$)|cluster/(?:local/config|[^/]+/configuration(?:/|$))"
                           r"|agents/[^/]+/(?:config/|key$)|groups/[^/]+/(?:files/|configuration$))")
 MASKED_VALUE = re.compile(r">\s*\*{4,}\s*<|" + REDACTED)

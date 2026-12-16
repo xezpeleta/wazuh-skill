@@ -92,6 +92,8 @@ and while it's down, nothing is detected. So:
 **Secrets.** Manager and group configs can contain cluster keys, webhook URLs and cloud credentials.
 `get` and `agentconf get` redact them on stdout. To edit and re-upload a config, save it with `-o FILE`
 (mode 600), and never `cat` or quote its secret values. Uploads of a redacted or masked file are refused.
+Alerts aren't redacted: command lines in them (`data.command` in sudo rule 5402, Docker exec events) can contain
+passwords. Aggregate by rule or user before listing commands, and if one shows up, tell the user to change it.
 
 ## Workflow A: writing a rule or decoder (4.x)
 
