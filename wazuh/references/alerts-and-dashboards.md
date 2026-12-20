@@ -19,7 +19,7 @@
 | Alerts index | `wazuh-alerts-4.x-YYYY.MM.DD` → pattern `wazuh-alerts-*` | findings: `wazuh-findings-v5-<category>-*` |
 | Time field | `timestamp` | `@timestamp` |
 | Archives (all events, if enabled) | `wazuh-archives-4.x-*` | `wazuh-events-v5-*` |
-| Vulnerabilities (4.8+) | `wazuh-states-vulnerabilities-*` | — |
+| Vulnerabilities (current state, 4.8+) | `wazuh-states-vulnerabilities-<cluster or hostname>` (`vulns` helper, `references/vulnerabilities.md`) | `wazuh-states-vulnerabilities`, agent fields under `wazuh.agent.*` |
 
 The server API doesn't serve alerts. They live only in the Indexer (port 9200, basic auth).
 

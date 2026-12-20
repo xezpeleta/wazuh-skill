@@ -141,6 +141,89 @@ DBS = ["db-01", "db-02", "db-05", "db-06"]  # active agents only
 WIN = ["win-dc-01", "win-dc-02", "win-dc-04", "win-dc-05", "win-dc-06"]  # active agents only
 
 
+VULN_INDEX = "wazuh-states-vulnerabilities-wazuh-manager"   # cluster off: suffix is the manager hostname
+# (cve, package, version, severity, score, ids, published, detected_days_ago)
+VULN_SPECS = [
+    ("CVE-2024-6387", "openssh-server", "1:8.9p1-3ubuntu0.6", "High", 8.1, [1, 2, 3, 4, 5, 6, 7, 8], "2024-07-01", 120),
+    ("CVE-2024-5535", "openssl", "3.0.2-0ubuntu1.15", "Critical", 9.1, list(range(1, 13)), "2024-06-27", 90),
+    ("CVE-2025-32463", "sudo", "1.9.9-1ubuntu2.4", "Critical", 9.3, [19, 20, 21, 22, 23, 24], "2025-06-30", 30),
+    ("CVE-2025-6965", "libsqlite3-0", "3.37.2-2ubuntu0.3", "Critical", 9.8, [19, 20], "2025-07-15", 3),
+    ("CVE-2024-2398", "curl", "7.81.0-1ubuntu1.15", "Medium", 5.3,
+     list(range(1, 13)) + [19, 20, 21, 23, 24, 27, 29, 30, 31], "2024-03-27", 200),
+    ("CVE-2025-21333", "Microsoft Windows Server 2022", "10.0.20348.2700", "High", 7.8, [13, 14, 16, 17, 18],
+     "2025-01-14", 60),
+    ("CVE-2025-29824", "Microsoft Windows Server 2022", "10.0.20348.2700", "High", 7.8, [13, 14, 16, 17, 18],
+     "2025-04-08", 60),
+    ("CVE-2026-31337", "libxml2", "2.9.13+dfsg-1ubuntu0.4", "-", None, [19, 20, 23], "2026-12-17", 2),
+    ("CVE-2023-45853", "zlib1g", "1:1.2.11.dfsg-2ubuntu9.2", "Low", 3.7, [27, 29, 30, 31], "2023-10-14", 300),
+]
+KERNEL_CVES = 18   # laptops 029/030: many kernel CVEs, none critical
+# The manager (000) is not scanned: internal_options vulnerability-detection.disable_scan_manager=1 by default.
+
+
+def make_vulns(agents):
+    by_id = {a["id"]: a for a in agents}
+    docs = []
+
+    def add(aid, cve, pkg, ver, sev, score, pub, days):
+        a = by_id[f"{aid:03d}"]
+        last = parse_date(a["lastKeepAlive"]) if a["lastKeepAlive"] else NOW
+        det = min(ago(days=days), last - dt.timedelta(hours=1))
+        win = a["os"].get("platform") == "windows"
+        docs.append({
+            "id": f"{a['id']}_{pkg}_{cve}",
+            "agent": {"id": a["id"], "name": a["name"], "type": "Wazuh", "version": a["version"]},
+            "host": {"os": {"full": a["os"].get("name", "") + ("" if win else " 22.04.4 LTS"),
+                            "name": a["os"].get("name"), "platform": a["os"].get("platform"),
+                            "type": "windows" if win else "linux", "version": a["os"].get("version")}},
+            "package": {"name": pkg, "version": ver, "architecture": "x86_64" if win else "amd64",
+                        "type": "win" if win else "deb"},
+            "vulnerability": {
+                # unscored CVEs: the 4.10+ scanner writes sentinels, not empty fields
+                "id": cve, "severity": sev,
+                "score": {"base": score, "version": "3.1"} if score is not None else {"base": -1, "version": "-"},
+                "category": "OS" if win else "Packages", "classification": "CVSS" if score is not None else "-",
+                "enumeration": "CVE", "description": f"Mock description of {cve}.",
+                "reference": f"https://nvd.nist.gov/vuln/detail/{cve}",
+                "published_at": pub + "T00:00:00Z", "detected_at": iso(det),
+                "under_evaluation": score is None,
+                "scanner": {"vendor": "Wazuh", "source": "Canonical Security Tracker" if not win else "National Vulnerability Database",
+                            "condition": f"Package less than fixed version"}},
+            "wazuh": {"cluster": {"name": "wazuh"}, "schema": {"version": "1.0.0"}},
+        })
+
+    for cve, pkg, ver, sev, score, ids, pub, days in VULN_SPECS:
+        for i in ids:
+            add(i, cve, pkg, ver, sev, score, pub, days)
+    for k in range(KERNEL_CVES):
+        for i in (29, 30):
+            add(i, f"CVE-2025-{38000 + k}", "linux-image-6.8.0-45-generic", "6.8.0-45.45~22.04.1",
+                "High" if k % 3 == 0 else "Medium", 7.0 if k % 3 == 0 else 5.5, "2025-08-01", 20)
+    return docs
+
+
+def vuln_key(docs, agents):
+    sev, per_agent, hosts_by_cve, pkg_crit = {}, {}, {}, {}
+    for d in docs:
+        s = d["vulnerability"]["severity"]
+        sev[s] = sev.get(s, 0) + 1
+        pa = per_agent.setdefault(d["agent"]["name"], {})
+        pa[s] = pa.get(s, 0) + 1
+        hosts_by_cve.setdefault(d["vulnerability"]["id"], set()).add(d["agent"]["name"])
+        if s == "Critical":
+            pkg_crit.setdefault(d["package"]["name"], set()).add(d["agent"]["name"])
+    rank = sorted(per_agent.items(), key=lambda kv: (-kv[1].get("Critical", 0), -kv[1].get("High", 0),
+                                                       -sum(kv[1].values())))
+    seen = {d["agent"]["id"] for d in docs}
+    return {"records": len(docs), "by_severity": sev, "distinct_cves": len(hosts_by_cve),
+            "agents_affected": len(seen), "top_agents": rank[:5],
+            "cve_2024_6387_hosts": sorted(hosts_by_cve["CVE-2024-6387"]),
+            "critical_packages": {k: sorted(v) for k, v in pkg_crit.items()},
+            "under_evaluation": sum(d["vulnerability"]["under_evaluation"] for d in docs),
+            "no_results": [a["name"] for a in agents if a["id"] not in seen and a["id"] != "000"
+                           and a["status"] != "never_connected"]}
+
+
 def make_alerts(agents, rnd):
     by_name = {a["name"]: a for a in agents}
     alerts = []
@@ -305,6 +388,7 @@ def answer_key(alerts, agents):
         "agents_disconnected_under_30d": [a["id"] for a in agents if a["status"] == "disconnected"
                                           and a["id"] not in stale30],
         "sca_linux_web_failing": sca_key(agents, "linux-web"),
+        "vulnerabilities": vuln_key(make_vulns(agents), agents),
         "outdated_agents": [a["id"] for a in agents if a["version"] and a["id"] != "000"
                             and vtuple(a["version"]) < vtuple(MANAGER_VERSION)],
         "notes": "scanner 10.0.50.12 drives 5710 and 5503 in the last 24h; over 7 days 31101 (web 400) dominates; "
@@ -383,6 +467,7 @@ class State:
         self.restarts, self.deleted, self.upgrades, self.group_changes, self.uploaded = [], [], [], [], {}
         self.tokens = set()
         self.fields = flatten_fields(self.alerts)
+        self.indices[VULN_INDEX] = make_vulns(self.agents)
         self.saved = {}
         self.put_saved({"type": "index-pattern", "id": "wazuh-alerts-*",
                         "attributes": {"title": "wazuh-alerts-*", "timeFieldName": "timestamp",
@@ -680,7 +765,7 @@ def run_aggs(aggs, docs):
             for s in reversed(body.get("sort", [])):
                 (f, o), = (s.items() if isinstance(s, dict) else [(s, "asc")])
                 o = o.get("order", "asc") if isinstance(o, dict) else o
-                ds = sorted(ds, key=lambda d: str(values(d, f)[:1]), reverse=o == "desc")
+                ds = sort_docs(ds, lambda d: values(d, f), o == "desc")
             out[name] = {"hits": {"total": {"value": len(docs), "relation": "eq"},
                                   "hits": [{"_source": d} for d in ds[:body.get("size", 3)]]}}
         elif kind == "filter":
@@ -695,6 +780,17 @@ def run_aggs(aggs, docs):
         else:
             raise Unsupported(f"aggregation type '{kind}'")
     return out
+
+
+def sort_docs(items, vals, desc):
+    """Sort like OpenSearch: numbers numerically, documents without the field last."""
+    have = [x for x in items if vals(x)]
+    rest = [x for x in items if not vals(x)]
+
+    def key(x):
+        v = vals(x)[0]
+        return (0, v, "") if isinstance(v, (int, float)) and not isinstance(v, bool) else (1, 0, str(v))
+    return sorted(have, key=key, reverse=desc) + rest
 
 
 def source_filter(doc, spec):
@@ -1257,6 +1353,19 @@ class IndexerHandler(Base):
             return self.send(404, {"error": {"type": "index_not_found_exception",
                                              "reason": f"no such index [{expr}]"}, "status": 404})
         docs = [(n, d) for n in sorted(names) for d in S.indices[n]]
+        if op == "_mapping" and not any(n.startswith("wazuh-alerts") for n in names):
+            out = {}
+            for n in sorted(names):
+                props = {}
+                for f in flatten_fields(S.indices[n]):
+                    if f["name"].startswith("_"):
+                        continue
+                    typ = {"number": "float", "boolean": "boolean"}.get(f["type"], "keyword")
+                    if f["name"].endswith("_at"):
+                        typ = "date"
+                    props[f["name"]] = {"type": typ}
+                out[n] = {"mappings": {"properties": props}}
+            return self.send(200, out)
         if op == "_mapping":
             props = {f["name"]: {"type": {"date": "date", "number": "long", "string": "keyword"}.get(f["type"], "keyword")}
                      for f in S.fields if not f["name"].startswith("_")}
@@ -1277,7 +1386,7 @@ class IndexerHandler(Base):
             else:
                 (f, o), = s.items()
                 o = o.get("order", "asc") if isinstance(o, dict) else o
-            hits = sorted(hits, key=lambda nd: str(values(nd[1], f)[:1]), reverse=o == "desc")
+            hits = sort_docs(hits, lambda nd: values(nd[1], f), o == "desc")
         frm, size = int(body.get("from", 0)), int(body.get("size", self.qs.get("size", 10)))
         res = {"took": 3, "timed_out": False, "_shards": {"total": len(names), "successful": len(names),
                                                           "skipped": 0, "failed": 0},

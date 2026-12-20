@@ -14,6 +14,7 @@ It follows the open Agent Skills format (a `SKILL.md` with instructions, plus re
 - **Active response:** lints response blocks (trigger pitfalls, timeouts, allowlist) with a preview of what they would have blocked, runs manual blocks safely, and shows block/unblock history.
 - **Enrollment and manager upgrades:** explains why agents re-enroll as duplicates after a manager restart, flags at-risk agents, finds duplicates, summarizes authd's decisions, and restores an agent's original key without ever printing it.
 - **Agent configuration:** edits centralized `agent.conf` (FIM/syscheck, whodata, log collection) safely: lint, backup, diff and a guard against dropping existing settings. Also reports SCA/CIS results.
+- **Host vulnerabilities:** reads Wazuh's vulnerability detection state (4.8+) to summarize CVEs by severity, rank the most exposed hosts and the packages to patch first, find every host with a given CVE, and flag hosts with missing or stale results.
 - **Hardening and health:** flags manager versions with known vulnerabilities, and covers exposure, accounts, lost events, and backup and restore.
 - **Host protection:** how to run fail2ban or CrowdSec alongside Wazuh without duplicate blocking.
 - **Migration:** helps move 4.x rules to 5.x, and explains the official migration tool.
@@ -22,7 +23,7 @@ The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
 | Script | Purpose |
 |---|---|
-| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `monitor`, `ism`, `ar`, `enrollment`, ...) |
+| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `vulns`, `monitor`, `ism`, `ar`, `enrollment`, ...) |
 | `check_ruleset.py` | Offline lint for 4.x rule and decoder XML |
 | `make_dashboard.py` | Builds dashboard NDJSON from a small spec |
 
@@ -97,6 +98,7 @@ the references. Fixes are listed in the [releases](https://github.com/xezpeleta/
 | Enrollment, duplicate agents, manager upgrades (`enrollment`) | `check`/`duplicates` tested in production; all of `enrollment` verified on 4.14.10 and an upgrade to 4.14.11, with Linux agents; clusters not tested |
 | Agent configuration (`agentconf`) | Mock, plus 4.14.10 checks of upload validation and how agents handle a rejected file |
 | SCA reports (`sca`) | Tested against the mock only |
+| Host vulnerabilities (`vulns`) | Written from the 4.8–4.14.11 and 5.0.0 source and docs; tested against the mock. The 404 on `GET /vulnerability`, the config section and the scanner log lines were checked on a live 4.14.11 manager; queries not yet run on a live indexer, 5.x untested |
 | Agent removal (`delete /agents`) | Tested in production (duplicate-agent cleanup); `status` is required, else HTTP 400 |
 | Agent restart and upgrade through the API | Tested against the mock only |
 | Dashboard multi-tenancy | Not tested yet |

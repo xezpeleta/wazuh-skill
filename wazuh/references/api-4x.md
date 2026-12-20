@@ -45,7 +45,7 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 | Delete | `DELETE /agents?agents_list=001,002&status=all&older_than=0s` (`status` is required: 400 without it; both `status` and `older_than` filter which listed agents really get removed; `older_than` defaults to 7d!) · add `purge=true` to also remove the key from client.keys |
 | Syscollector inventory | `GET /syscollector/{id}/os\|hardware\|packages\|processes\|ports\|netaddr\|hotfixes` |
 | FIM / SCA / rootcheck | `GET /syscheck/{id}` · `GET /sca/{id}` · `GET /sca/{id}/checks/{policy_id}` · `PUT /syscheck?agents_list=` (run scan) |
-| Vulnerabilities | 4.8+: stored in the indexer (`wazuh-states-vulnerabilities-*`), so use `wazuh_api.py indexer`. Before 4.8: `GET /vulnerability/{id}` |
+| Vulnerabilities | 4.8+: no API endpoint; state is in the indexer (`wazuh-states-vulnerabilities*`): use `wazuh_api.py vulns`, see `references/vulnerabilities.md`. Before 4.8: `GET /vulnerability/{id}` |
 | Active response | `PUT /active-response?agents_list=001` body `{"command": "firewall-drop600", "arguments": [], "alert": {"data": {"srcip": "1.2.3.4"}}}`. The name is a configured response (command + timeout). `!firewall-drop` runs the script directly and is permanent. Use `ar run`, and see `references/active-response.md` §6 |
 
 ## Groups (centralized config)

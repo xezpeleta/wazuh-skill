@@ -230,7 +230,8 @@ From the 5.0.0 API spec:
 | `PUT /active-response` | Removed, with no replacement (§8) |
 | `/agents`, `/groups`, `/security`, `/mitre` | Kept. `GET /agents` no longer has `node_name` (HTTP 400 if used) |
 
-- New: `POST|GET|DELETE /agents/enrollment-tokens`, `PUT /agents/scan/vulnerability`.
+- New: `POST|GET|DELETE /agents/enrollment-tokens`, `PUT /agents/scan/vulnerability` (queues a scan for 5.0
+  agents; results are in the `wazuh-states-vulnerabilities` index, see `references/vulnerabilities.md`).
 - Every installation is a cluster node. Use `GET /cluster/nodes` for the node id.
 - 5.x agents use HTTPS on **1517** for everything, and enroll with a token. 4.x agents can still connect
   on 1514 and 1515; close those once every agent is upgraded.

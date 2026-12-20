@@ -33,6 +33,7 @@ Sub-commands (run with -h for details):
   dashboard find|export|import|validate   Wazuh dashboard saved objects (import validates fields first)
   agentconf get|check|put|status         group agent.conf with lint, backup, diff and removal guard
   sca scores|failing                     SCA/CIS results per agent and most-failed checks across a group
+  vulns summary|top|list                 vulnerability detection state (4.8+): worst hosts, CVEs, packages
   monitor channels|check|run|put|...     Indexer Alerting monitors (dry run before save) and Notifications
   ism show|check|apply                   retention (Index State Management) with a deletion preview
   enrollment check|duplicates|log|key-line  re-enrollment risk, duplicate agents, authd decisions, key restore
@@ -1154,6 +1155,206 @@ def cmd_sca(args):
         out = {"agents_with_results": n_scanned, "most_failed_checks": top}
     if skipped:
         out["skipped"] = skipped
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+# -- vulnerability detection state (4.8+: wazuh-states-vulnerabilities-*) -------------------
+# One document per (agent, package, CVE) that is vulnerable *now*. Fixed ones are deleted, so there is
+# no history here: alerts (rule.groups=vulnerability-detector, 4.x) carry the detected/solved events.
+# 5.x keeps agent fields under wazuh.agent.*: AGENT_PREFIX is probed from a sample document.
+
+VULN_INDEX = "wazuh-states-vulnerabilities*"   # 4.x: -<cluster name or manager hostname>; 5.x: no suffix
+SEVERITIES = ["Critical", "High", "Medium", "Low", "-"]
+VULN_FIELDS = ("agent.id,agent.name,vulnerability.id,vulnerability.severity,vulnerability.score.base,"
+               "package.name,package.version,vulnerability.detected_at,vulnerability.under_evaluation")
+
+
+def vuln_severity(text):
+    out = []
+    for s in text.split(","):
+        s = s.strip()
+        hit = [x for x in SEVERITIES if x.lower() == s.lower()]
+        if s.lower() in ("none", "untriaged", "unknown"):
+            hit = ["-"]
+        if not hit:
+            die(f"unknown severity '{s}' (use {', '.join(SEVERITIES)}; '-' means no CVSS score yet)")
+        out += hit
+    return out
+
+
+def af(args, name):
+    """Agent field name for this schema: agent.id (4.x) or wazuh.agent.id (5.x)."""
+    return getattr(args, "agent_prefix", "agent.") + name
+
+
+def vuln_probe(args):
+    s, _, d = indexer_request("POST", f"/{args.index}/_search",
+                              body=json.dumps({"size": 1, "_source": ["wazuh.agent.id", "agent.id"]}).encode())
+    hits = json.loads(d).get("hits", {}).get("hits", []) if s == 200 else []
+    src = hits[0].get("_source", {}) if hits else {}
+    args.agent_prefix = "wazuh.agent." if get_path(src, "wazuh.agent.id") is not None else "agent."
+    if args.agent_prefix != "agent." and args.fields == VULN_FIELDS:
+        args.fields = VULN_FIELDS.replace("agent.", args.agent_prefix)
+
+
+def vuln_query(args, api=None):
+    flt, must_not = parse_where(args.where)
+    if args.agent:
+        vals = [v.strip() for v in args.agent.split(",") if v.strip()]
+        by_id = all(re.fullmatch(r"\d{1,5}", v) for v in vals)
+        field = af(args, "id" if by_id else "name")
+        if by_id:
+            vals = [v.zfill(3) for v in vals]
+        flt.append({"terms": {field: vals}})
+    if args.group:
+        api = api or WazuhAPI()
+        ids = [a["id"] for a in target_agents(api, args)]
+        if not ids:
+            die(f"group '{args.group}' has no agents")
+        flt.append({"terms": {af(args, "id"): ids}})
+    if args.severity:
+        flt.append({"terms": {"vulnerability.severity": vuln_severity(args.severity)}})
+    if args.cve:
+        flt.append({"terms": {"vulnerability.id": [c.strip().upper() for c in args.cve.split(",")]}})
+    if args.package:
+        flt.append({"terms": {"package.name": [p.strip() for p in args.package.split(",")]}})
+    if args.min_score is not None:  # unscored CVEs carry -1, so they drop out here
+        flt.append({"range": {"vulnerability.score.base": {"gte": args.min_score}}})
+    if args.since:
+        flt.append({"range": {"vulnerability.detected_at": {"gte": f"now-{args.since}"}}})
+    return {"bool": {"filter": flt, "must_not": must_not}}
+
+
+def vuln_search(args, body):
+    s, ctype, d = indexer_request("POST", f"/{args.index}/_search", body=json.dumps(body).encode())
+    if s == 200 and json.loads(d).get("_shards", {}).get("total") == 0:
+        s = 404  # a wildcard that matches no index answers 200 with no shards
+    if s == 404:
+        die(f"no index matches {args.index}. Vulnerability detection is off, the indexer connector "
+            "(<indexer> in ossec.conf) is not set up, or the manager is older than 4.8 (then use "
+            "`get /vulnerability/{agent_id}`). Check `get /manager/configuration -p "
+            "section=vulnerability-detection` and the vulnerability-scanner log.")
+    if s != 200:
+        emit(s, ctype, d)
+        sys.exit(1)
+    res = json.loads(d)
+    if res.get("_shards", {}).get("failed"):
+        print("warning: some shards failed, counts are too low", file=sys.stderr)
+    return res
+
+
+def unscored(score):
+    return None if score is None or score < 0 else score
+
+
+def sev_counts(agg):
+    c = {b["key"]: b["doc_count"] for b in agg.get("buckets", [])}
+    return {k: c[k] for k in SEVERITIES + sorted(set(c) - set(SEVERITIES)) if c.get(k)}
+
+
+def sev_rank(agent):
+    c = agent["by_severity"]
+    return tuple(-c.get(s, 0) for s in SEVERITIES[:4]) + (-agent["total"], agent["id"])
+
+
+def vuln_coverage(args, seen_ids):
+    """Agents the server API knows that have no vulnerability record (None if the API can't be used)."""
+    try:
+        api = WazuhAPI()
+        agents = all_agents(api, "id,name,status,lastKeepAlive,os.platform,os.name")
+        if args.group:
+            ids = {a["id"] for a in target_agents(api, args)}
+            agents = [a for a in agents if a["id"] in ids]
+    except SystemExit:
+        return None
+    if args.agent:
+        want = {v.strip() for v in args.agent.split(",")}
+        want |= {v.zfill(3) for v in want if v.isdigit()}
+        agents = [a for a in agents if a["id"] in want or a["name"] in want]
+    stale = [a for a in agents if a["id"] in seen_ids and a.get("status") != "active"]
+    never = [a for a in agents if a.get("status") == "never_connected"]
+    missing = [a for a in agents if a["id"] not in seen_ids and a not in never]
+    return {"agents_considered": len(agents), "never_connected": len(never),
+            "results_not_current": [{"id": a["id"], "name": a.get("name"), "status": a.get("status"),
+                                     "last_keep_alive": a.get("lastKeepAlive")} for a in stale],
+            "agents_without_results": [{"id": a["id"], "name": a.get("name"), "status": a.get("status"),
+                                        "os": (a.get("os") or {}).get("name") or (a.get("os") or {}).get("platform")}
+                                       for a in missing]}
+
+
+def cmd_vulns(args):
+    vuln_probe(args)
+    query = vuln_query(args)
+    aid, aname = af(args, "id"), af(args, "name")
+    if args.action == "summary":
+        aggs = {
+            "sev": {"terms": {"field": "vulnerability.severity", "size": 10}},
+            "cves": {"cardinality": {"field": "vulnerability.id"}},
+            "agents_n": {"cardinality": {"field": aid}},
+            "evaluating": {"filter": {"term": {"vulnerability.under_evaluation": True}}},
+            "newest": {"max": {"field": "vulnerability.detected_at"}},
+            "agents": {"terms": {"field": aid, "size": 10000},
+                       "aggs": {"sev": {"terms": {"field": "vulnerability.severity", "size": 10}},
+                                "name": {"terms": {"field": aname, "size": 1}}}},
+            "pkgs": {"terms": {"field": "package.name", "size": args.size},
+                     "aggs": {"cves": {"cardinality": {"field": "vulnerability.id"}},
+                              "hosts": {"cardinality": {"field": aid}}}},
+            "top_cves": {"terms": {"field": "vulnerability.id", "size": args.size},
+                         "aggs": {"hosts": {"cardinality": {"field": aid}},
+                                  "d": {"top_hits": {"size": 1, "_source": [
+                                      "vulnerability.severity", "vulnerability.score.base", "package.name"]}}}},
+        }
+        res = vuln_search(args, {"size": 0, "track_total_hits": True, "query": query, "aggs": aggs})
+        a = res.get("aggregations", {})
+        agents = []
+        for b in a["agents"]["buckets"]:
+            names = b.get("name", {}).get("buckets", [])
+            agents.append({"id": b["key"], "name": names[0]["key"] if names else None,
+                           "total": b["doc_count"], "by_severity": sev_counts(b["sev"])})
+        agents.sort(key=sev_rank)
+        top_cves = []
+        for b in a["top_cves"]["buckets"]:
+            hits = b["d"]["hits"]["hits"]
+            src = hits[0]["_source"] if hits else {}
+            v = src.get("vulnerability", {})
+            top_cves.append({"cve": b["key"], "hosts": b["hosts"]["value"], "severity": v.get("severity"),
+                             "score": unscored((v.get("score") or {}).get("base")),
+                             "package": (src.get("package") or {}).get("name")})
+        out = {"index": args.index,
+               "note": "current state: one record per agent+package+CVE; fixed ones are removed. "
+                       "Severity '-' = not scored yet (under_evaluation, score -1)",
+               "records": total_hits(res), "distinct_cves": a["cves"]["value"],
+               "agents_affected": a["agents_n"]["value"], "by_severity": sev_counts(a["sev"]),
+               "under_evaluation": a["evaluating"]["doc_count"],
+               "newest_detection": a["newest"].get("value_as_string"),
+               "top_agents": agents[:args.size],
+               "top_packages": [{"package": b["key"], "records": b["doc_count"], "cves": b["cves"]["value"],
+                                 "hosts": b["hosts"]["value"]} for b in a["pkgs"]["buckets"]],
+               "most_widespread_cves": top_cves}
+        if not args.no_coverage:
+            cov = vuln_coverage(args, {x["id"] for x in agents})
+            if cov is not None:
+                out["coverage"] = cov
+    elif args.action == "top":
+        agg = {"terms": {"field": args.field, "size": args.size},
+               "aggs": {"sev": {"terms": {"field": "vulnerability.severity", "size": 10}},
+                        "hosts": {"cardinality": {"field": aid}},
+                        "cves": {"cardinality": {"field": "vulnerability.id"}}}}
+        res = vuln_search(args, {"size": 0, "track_total_hits": True, "query": query, "aggs": {"top": agg}})
+        out = {"index": args.index, "records": total_hits(res), "field": args.field,
+               "buckets": [{"value": b["key"], "records": b["doc_count"], "hosts": b["hosts"]["value"],
+                            "cves": b["cves"]["value"], "by_severity": sev_counts(b["sev"])}
+                           for b in res["aggregations"]["top"]["buckets"]]}
+    else:  # list
+        fields = [f.strip() for f in args.fields.split(",") if f.strip()]
+        sort = [{"vulnerability.score.base": {"order": "desc", "missing": "_last"}},
+                {"vulnerability.detected_at": {"order": "desc"}}]
+        res = vuln_search(args, {"size": args.size, "track_total_hits": True, "query": query, "sort": sort,
+                                 "_source": fields})
+        rows = [{f: (unscored(get_path(h.get("_source", {}), f)) if f.endswith("score.base")
+                     else get_path(h.get("_source", {}), f)) for f in fields} for h in res["hits"]["hits"]]
+        out = {"index": args.index, "records": total_hits(res), "shown": len(rows), "vulnerabilities": rows}
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
 
@@ -2704,6 +2905,33 @@ def main():
     sp.add_argument("--size", type=int, default=10, help="failing: how many checks to show")
     sp.set_defaults(fn=cmd_sca)
 
+    sp = sub.add_parser("vulns", help="vulnerability detection state (4.8+): summary / top / list",
+                        description="Reads wazuh-states-vulnerabilities-* (current state, not history).\n"
+                        "Examples:\n"
+                        "  vulns summary                                  # severity counts, worst hosts, packages, coverage\n"
+                        "  vulns summary --group linux-web\n"
+                        "  vulns list --agent 003 --severity critical,high   # one host, highest score first\n"
+                        "  vulns list --cve CVE-2024-6387 --size 500     # every host with that CVE\n"
+                        "  vulns top package.name --severity critical    # packages to patch first\n"
+                        "  vulns top agent.name --since 7d               # newly detected in the last 7 days\n"
+                        "  vulns top host.os.full                        # by OS",
+                        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp.add_argument("action", choices=["summary", "top", "list"])
+    sp.add_argument("field", nargs="?", help="top only: agent.name, package.name, vulnerability.id, host.os.full...")
+    sp.add_argument("--agent", help="comma-separated agent ids or names (000 is the manager)")
+    sp.add_argument("--group", help="agents of this group (resolved through the server API)")
+    sp.add_argument("--severity", help="comma-separated: critical,high,medium,low or '-' (no score yet)")
+    sp.add_argument("--cve", help="comma-separated CVE ids")
+    sp.add_argument("--package", help="comma-separated package names (exact)")
+    sp.add_argument("--min-score", type=float, help="CVSS base score >= N")
+    sp.add_argument("--since", help="only detected in this window (vulnerability.detected_at), e.g. 7d")
+    sp.add_argument("--where", action="append", help="extra filter, same syntax as alerts --where")
+    sp.add_argument("--size", type=int, default=10, help="buckets (summary/top) or rows (list, default 10)")
+    sp.add_argument("--fields", default=VULN_FIELDS, help="columns for list")
+    sp.add_argument("--index", default=VULN_INDEX)
+    sp.add_argument("--no-coverage", action="store_true", help="summary: skip the server API agent cross-check")
+    sp.set_defaults(fn=cmd_vulns, agents=None)
+
     sp = sub.add_parser("monitor", help="Indexer Alerting monitors and Notifications channels",
                         description="Examples:\n"
                         "  monitor channels                       # Notifications channels (destination ids)\n"
@@ -2787,6 +3015,8 @@ def main():
     args = p.parse_args()
     if args.cmd == "alerts" and args.action == "top" and not args.field:
         p.error("alerts top needs a FIELD, e.g. rule.id")
+    if args.cmd == "vulns" and args.action == "top" and not args.field:
+        p.error("vulns top needs a FIELD, e.g. agent.name, package.name or vulnerability.id")
     if args.cmd == "dashboard" and args.action == "import" and not args.file:
         p.error("dashboard import needs an NDJSON file")
     sys.exit(args.fn(args))

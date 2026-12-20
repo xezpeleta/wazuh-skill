@@ -1,12 +1,12 @@
 ---
 name: wazuh
-description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (status, restart, upgrade, groups, removal, enrollment, duplicates), manager/cluster health, logs and config, agent.conf (FIM, whodata, log collection), SCA/CIS results, custom rules and decoders (4.x XML, 5.x YAML/Sigma) with logtest, alert investigation, noise tuning, dashboards, active response and IP blocking, fail2ban or CrowdSec alongside Wazuh, indexer monitors and notifications (Slack, Teams, email, webhook), retention (ISM, full disk), hardening Wazuh itself (CVEs, exposed ports, passwords, backups), lost or dropped events, and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
+description: Operate a Wazuh SIEM/XDR deployment and write detection content for it. Use for agents (status, restart, upgrade, groups, removal, enrollment, duplicates), manager/cluster health, logs and config, agent.conf (FIM, whodata, log collection), SCA/CIS results, host vulnerabilities (CVEs per agent, package or severity, patch priorities), custom rules and decoders (4.x XML, 5.x YAML/Sigma) with logtest, alert investigation, noise tuning, dashboards, active response and IP blocking, fail2ban or CrowdSec alongside Wazuh, indexer monitors and notifications (Slack, Teams, email, webhook), retention (ISM, full disk), hardening Wazuh itself (CVEs, exposed ports, passwords, backups), lost or dropped events, and 4.x to 5.x migration. Use it whenever the user mentions Wazuh, OSSEC, ossec.conf, local_rules.xml, wazuh-logtest, wazuh-alerts, the Wazuh dashboard, rule IDs in the 100000 range, or wants a SIEM rule/decoder for a log line, even without saying "Wazuh skill".
 license: MIT
 ---
 
 # Wazuh
 
-This skill covers ten jobs:
+This skill covers eleven jobs:
 1. **Manager operations** through the Wazuh server API: agents, groups, config, health, logs.
 2. **Detection content**: decoders and rules. You write them, check them offline, test them on the
    real engine, deploy them, and confirm they fire.
@@ -21,6 +21,7 @@ This skill covers ten jobs:
    the original IDs.
 9. **Hardening and health of Wazuh itself**: known vulnerabilities, exposure, accounts, lost events, backups.
 10. **Host protection**: fail2ban, CrowdSec and the host firewall next to Wazuh.
+11. **Vulnerabilities of monitored hosts**: CVEs per agent, package and severity, and what to patch first.
 
 Everything goes through `scripts/wazuh_api.py` (Python stdlib only), so login, token refresh, TLS,
 backups and error handling are handled the same way every time. Run it with `-h`, or `<cmd> -h`,
@@ -65,7 +66,7 @@ Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysi
 and while it's down, nothing is detected. So:
 
 - **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
-  indexer `_search`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`,
+  indexer `_search`, `vulns`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`,
   `enrollment check/duplicates/log`): run them freely.
   `monitor run` is a dry run and sends nothing.
 - **Changes** (upload/overwrite files, PUT config or agent.conf, restart, upgrade, delete agents,
@@ -303,6 +304,20 @@ Read `references/host-protection.md`.
    local tool bans, and Wazuh collects, correlates and alerts.
 3. Set up visibility before any new blocking: decoder and rules in `references/rules-decoders-4x.md` §7.
 4. Pilot on one host, and check both the block and the unblock in the real firewall.
+
+## Workflow L: host vulnerabilities
+
+Read `references/vulnerabilities.md`. From 4.8 the state is in the indexer (`wazuh-states-vulnerabilities*`),
+not the server API. It holds what is vulnerable **now**; the alerts hold what changed.
+1. `vulns summary` (add `--group` or `--agent` to narrow it). Report records, distinct CVEs and hosts
+   together, by severity, with unscored ones (`-`) apart. Name the worst hosts and the packages whose
+   upgrade closes the most critical/high records.
+2. Drill down: `vulns list --agent X`, `vulns list --cve CVE-...`, `vulns top package.name --severity critical`.
+3. Always state coverage: agents with no results (inventory missing, OS unsupported), results from
+   disconnected agents (stale), and that the manager itself isn't scanned by default. An empty index or
+   a missing host: run the checks in §5 before calling anything clean.
+4. A version match is not proof. For a CVE that drives a decision, check `vulnerability.scanner.condition`
+   against the vendor advisory (backports, kernels), and don't invent exploit status.
 
 ## When things fail
 

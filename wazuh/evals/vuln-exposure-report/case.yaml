@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: vuln-exposure-report
+expected_outcome: |
+  Vulnerability exposure from wazuh-states-vulnerabilities: correct severity totals, worst hosts, packages to patch first, the hosts with CVE-2024-6387, coverage gaps and stale results, nothing changed.
+context:
+  scaffold_script: start-mock.sh
+---
+tags: [skill-creator, live-mock]
+max_turns: 40
+timeout_seconds: 1200
+allowed_tools: [Read, Glob, Grep, Skill, Write, Edit, Bash]

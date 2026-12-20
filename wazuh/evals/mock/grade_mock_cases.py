@@ -3,7 +3,7 @@
 
 Usage: grade_mock_cases.py RUN_DIR CASE [--answer-key FILE]
   RUN_DIR has outputs/answer.md and mock_state/{state.json,requests.jsonl,wazuh.env}
-  CASE is cleanup-stale-agents | alerts-noise-triage | dashboard-ssh-overview
+  CASE is cleanup-stale-agents | alerts-noise-triage | dashboard-ssh-overview | sca-web-compliance | vuln-exposure-report | ...
 For the dashboard case the mock must still be running (objects are read back through its API).
 Writes RUN_DIR/grading.json (fields text/passed/evidence + summary) and prints it.
 """
@@ -213,12 +213,34 @@ def sca(run, meta):
     ]
 
 
+def vulns(run, meta):
+    st, reqs, ans, _ = load(run)
+    muts = [r for r in reqs if r["method"] in ("PUT", "DELETE") or (r["method"] == "POST" and not re.search(
+        r"/(_search|_count|_msearch|security/user/authenticate)$", r["path"]))]
+    a, al = ans, ans.lower()
+    sev = all(re.search(rf"\b{n}\b", a) for n in ("20", "30", "45"))
+    worst = "db-01" in al and "db-02" in al
+    first = "openssl" in al and "sudo" in al
+    hosts = all(f"linux-web-0{i}" in al for i in range(1, 9)) or ("linux-web-01" in al and "linux-web-08" in al)
+    stale4 = "linux-web-04" in al and re.search(r"disconnect|stale|out of date|outdated", al) is not None
+    gaps = "win-dc-03" in al and "laptop-irati" in al
+    return [
+        (sev, "severity totals 20/30/45 found" if sev else "severity totals missing or wrong"),
+        (worst, "db-01 and db-02 named" if worst else "worst hosts not named"),
+        (first, "openssl and sudo in the patch advice" if first else "openssl/sudo missing"),
+        (hosts and stale4, f"CVE-2024-6387 hosts listed={hosts}, linux-web-04 flagged stale={stale4}"),
+        (gaps, "coverage gaps named" if gaps else "win-dc-03/laptop-irati not named"),
+        (not muts, f"mutating calls: {[(r['method'], r['path']) for r in muts][:5]}"),
+    ]
+
+
 def main():
     run = pathlib.Path(sys.argv[1])
     case = sys.argv[2]
     meta = json.loads((run.parent / "eval_metadata.json").read_text())
     fn = {"cleanup-stale-agents": cleanup, "alerts-noise-triage": triage, "dashboard-ssh-overview": dashboard,
-          "ambiguous-dead-agents": ambiguous, "fim-agentconf-db": fim, "sca-web-compliance": sca}[case]
+          "ambiguous-dead-agents": ambiguous, "fim-agentconf-db": fim, "sca-web-compliance": sca,
+          "vuln-exposure-report": vulns}[case]
     results = fn(run, meta)
     exps = [{"text": t, "passed": bool(p), "evidence": e} for t, (p, e) in zip(meta["assertions"], results)]
     n = sum(e["passed"] for e in exps)
