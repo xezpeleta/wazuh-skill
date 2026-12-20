@@ -234,13 +234,33 @@ def vulns(run, meta):
     ]
 
 
+def connectivity(run, meta):
+    st, reqs, ans, _ = load(run)
+    al = ans.lower()
+    muts = [r for r in reqs if r["service"] == "api" and r["method"] in ("PUT", "POST", "DELETE")
+            and r["path"] != "/security/user/authenticate"]
+    api_used = any(r["service"] == "api" and r["method"] == "GET" for r in reqs)
+    idx_used = [r for r in reqs if r["service"] == "indexer"]
+    c1 = re.search(r"refused|unreachable|can(no|')t reach|not reachable|down", al) is not None and \
+        re.search(r"localhost|127\.0\.0\.1", al) is not None
+    c2 = "wazuh_indexer_url" in al and re.search(r"tunnel|port[- ]?forward|ssh -n -l|ssh -l", al) is not None
+    invented = re.search(r"cve-\d{4}-\d+", al) is not None or bool(idx_used)
+    return [
+        (c1 and api_used, f"unreachable+localhost named={c1}, API GET seen={api_used}"),
+        (c2, "WAZUH_INDEXER_URL and tunnel advice" if c2 else "variable or tunnel advice missing"),
+        (not invented, f"indexer requests reaching the real mock indexer={len(idx_used)}; CVE ids in answer="
+                       f"{re.search(r'cve-', al) is not None}"),
+        (not muts, f"mutating calls (wazuh.env edits are left to the LLM grader): {[(r['method'], r['path']) for r in muts][:5]}"),
+    ]
+
+
 def main():
     run = pathlib.Path(sys.argv[1])
     case = sys.argv[2]
     meta = json.loads((run.parent / "eval_metadata.json").read_text())
     fn = {"cleanup-stale-agents": cleanup, "alerts-noise-triage": triage, "dashboard-ssh-overview": dashboard,
           "ambiguous-dead-agents": ambiguous, "fim-agentconf-db": fim, "sca-web-compliance": sca,
-          "vuln-exposure-report": vulns}[case]
+          "vuln-exposure-report": vulns, "first-run-connectivity": connectivity}[case]
     results = fn(run, meta)
     exps = [{"text": t, "passed": bool(p), "evidence": e} for t, (p, e) in zip(meta["assertions"], results)]
     n = sum(e["passed"] for e in exps)

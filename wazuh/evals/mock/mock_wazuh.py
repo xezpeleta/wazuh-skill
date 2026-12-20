@@ -1339,6 +1339,8 @@ class IndexerHandler(Base):
         if r in ("", "/"):
             return self.send(200, {"name": "wazuh-indexer", "cluster_name": "wazuh-cluster",
                                    "version": {"distribution": "opensearch", "number": "2.19.1"}})
+        if r.startswith("/_cluster/health"):
+            return self.send(200, {"cluster_name": "wazuh-cluster", "status": "green", "number_of_nodes": 1})
         if r.startswith("/_cat/indices"):
             lines = [f"green open {n} 1 0 {len(d)} 0 1mb 1mb" for n, d in sorted(S.indices.items())]
             return self.send(200, "\n".join(lines) + "\n", "text/plain")

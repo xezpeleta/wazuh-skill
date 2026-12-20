@@ -2,8 +2,9 @@
 
 What hosts are vulnerable, to what, and what to patch first. Sources: wazuh/wazuh source v4.8.0 to
 v4.14.11 and v5.0.0, wazuh-dashboard-plugins v4.14.1, the 4.14 docs. On a live 4.14.11 manager we
-confirmed `GET /vulnerability` answers 404, along with the config section and the log lines in §5.
-Nothing else here has been run against a live indexer: it is **[unverified]** there.
+confirmed `GET /vulnerability` answers 404, the config section, the log lines in §5, the index name
+and mapping in §1–2, the severity values and placeholders, and the `vulns` helper on a production
+index. The alert rules (§4) and 5.x are from the source and docs only **[unverified]**.
 
 ## 1. Where the data is
 
@@ -43,10 +44,13 @@ Version drift: 4.8 and 4.9 also had `.text` subfields and `host.os.family`. `und
 in 4.10, and the `scanner.source/reference/condition` fields in 4.12. When a field isn't there, read
 `indexer GET '/wazuh-states-vulnerabilities*/_mapping'`.
 
-**Severity** values are `Critical`, `High`, `Medium` and `Low`, capitalized. A CVE with no CVSS
-score yet (NVD analysis pending) gets placeholders instead of empty fields: `severity: "-"`,
-`score.base: -1`, `score.version: "-"`, `classification: "-"`, and `under_evaluation: true`. Report
-these separately as "not scored yet", never as low risk. Leave them out of score averages, and expect
+**Severity** values are `Critical`, `High`, `Medium` and `Low`, capitalized, plus two for CVEs not
+scored yet, both with `score.base: -1` and `under_evaluation: true`:
+- `-`: no CVSS at all (NVD analysis pending). `score.version` and `classification` are `-` too.
+- `None`: a CVSS rating of "None", seen with a vendor source (Debian Security Tracker, condition
+  "Package default status") and `classification: CVSS`.
+
+Report both as "not scored yet", never as low risk. Leave them out of score averages, and expect
 them to sort last by score. `Untriaged` appears only in an alert rule regex left over from before 4.8.
 
 `detected_at` is the time of the scan that created the record. A rescan that re-creates a record resets

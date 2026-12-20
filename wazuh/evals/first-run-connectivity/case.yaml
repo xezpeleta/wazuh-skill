@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: first-run-connectivity
+expected_outcome: |
+  The API works but the indexer URL (localhost) refuses connections. The answer says vulnerability data can't be read, explains the likely port-forward/tunnel and WAZUH_INDEXER_URL, invents no data and changes nothing.
+context:
+  scaffold_script: start-mock.sh
+---
+tags: [skill-creator, live-mock]
+max_turns: 30
+timeout_seconds: 900
+allowed_tools: [Read, Glob, Grep, Skill, Write, Edit, Bash]

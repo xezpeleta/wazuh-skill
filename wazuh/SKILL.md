@@ -44,6 +44,12 @@ Then run:
 python3 scripts/wazuh_api.py info
 ```
 
+`info` only proves the server API. The indexer (alerts, vulns, monitors, retention) and the dashboard are
+reached separately, and one can be down while the others work. Before the first indexer or dashboard
+command, or when one fails to connect, run `doctor`: one line per component (OK, UNREACHABLE, AUTH FAILED,
+NOT CONFIGURED) with the fix and what each missing variable unlocks. Diagnose and tell the user; don't
+start tunnels or change their env file yourself.
+
 `major_version` decides which reference to use:
 - **4.x**: XML ruleset under `/var/ossec`, API on :55000, logtest on the manager. Read
   `references/rules-decoders-4x.md` for content work and `references/api-4x.md` for endpoints.
@@ -65,7 +71,7 @@ checker, and give exact deployment and test commands for them to run.
 Wazuh managers are security infrastructure. A bad rule file stops `wazuh-analysisd` from starting,
 and while it's down, nothing is detected. So:
 
-- **Read-only calls** (GET, logtest, `info`, `download`, `audit`, `alerts`, `dashboard find/export`,
+- **Read-only calls** (GET, logtest, `info`, `doctor`, `download`, `audit`, `alerts`, `dashboard find/export`,
   indexer `_search`, `vulns`, `monitor channels/list/check/run/get/alerts`, `ism show/check`, `ar list/check/history`,
   `enrollment check/duplicates/log`): run them freely.
   `monitor run` is a dry run and sends nothing.
@@ -334,8 +340,11 @@ not the server API. It holds what is vulnerable **now**; the alerts hold what ch
   Ask the admin to map one. Don't switch to other credentials yourself.
 - More agents than before after a manager restart or upgrade, or agents registered under their
   hostnames: spurious re-enrollment. Go to Workflow I.
-- `cannot reach`: wrong URL or port, a firewall, or the API is bound to localhost only (`api.yaml`
-  `host`).
+- `cannot reach` (any component): the error names the variable behind the URL and the likely cause. A
+  `localhost`/`127.0.0.1` URL that refuses usually means an SSH port-forward to a service bound to
+  loopback on the manager is down: ask the user to start it, or to point the variable at a reachable
+  address. Otherwise: wrong host or port, a firewall, or the service's binding (API: `host` in `api.yaml`;
+  indexer: `network.host` in `opensearch.yml`). `doctor` checks all three components at once.
 - HTTP 404 on an endpoint listed in the reference: older or newer version. Check `info` and tell the
   user instead of guessing a different endpoint.
 - Rule matches in logtest but no alert shows up: the ruleset wasn't reloaded, the level is below

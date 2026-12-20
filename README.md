@@ -23,7 +23,7 @@ The skill ships with stdlib-only Python scripts in `wazuh/scripts/`:
 
 | Script | Purpose |
 |---|---|
-| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `vulns`, `monitor`, `ism`, `ar`, `enrollment`, ...) |
+| `wazuh_api.py` | CLI for the server API, indexer and dashboard (`doctor`, `info`, `get/put/post/delete`, `logtest`, `alerts`, `dashboard`, `agentconf`, `sca`, `vulns`, `monitor`, `ism`, `ar`, `enrollment`, ...) |
 | `check_ruleset.py` | Offline lint for 4.x rule and decoder XML |
 | `make_dashboard.py` | Builds dashboard NDJSON from a small spec |
 
@@ -68,8 +68,10 @@ Without `WAZUH_CA_CERT` (or `WAZUH_VERIFY_SSL=true`), certificates aren't verifi
 Keep the file readable only by you (`chmod 600`). The agent never needs to see the passwords. Check the connection:
 
 ```bash
-python3 wazuh/scripts/wazuh_api.py info
+python3 wazuh/scripts/wazuh_api.py doctor
 ```
+
+`doctor` checks the API, the indexer and the dashboard separately, since one can be down while the others work. It reports which commands each one enables, and for each failure it names the variable to fix (for example a `127.0.0.1` URL whose SSH port-forward is down). It exits 2 if a configured component fails, and with `--strict` also if the indexer or dashboard isn't configured.
 
 If your agent runs in a cloud sandbox, the scripts can only reach a manager that sandbox can reach over the network. For a manager on an internal network, use an agent that runs on your machine.
 
@@ -98,11 +100,12 @@ the references. Fixes are listed in the [releases](https://github.com/xezpeleta/
 | Enrollment, duplicate agents, manager upgrades (`enrollment`) | `check`/`duplicates` tested in production; all of `enrollment` verified on 4.14.10 and an upgrade to 4.14.11, with Linux agents; clusters not tested |
 | Agent configuration (`agentconf`) | Mock, plus 4.14.10 checks of upload validation and how agents handle a rejected file |
 | SCA reports (`sca`) | Tested against the mock only |
-| Host vulnerabilities (`vulns`) | Written from the 4.8–4.14.11 and 5.0.0 source and docs; tested against the mock. The 404 on `GET /vulnerability`, the config section and the scanner log lines were checked on a live 4.14.11 manager; queries not yet run on a live indexer, 5.x untested |
+| Host vulnerabilities (`vulns`) | Verified on 4.14.11 (index mapping, severity values, all queries) and the mock; alert rules from source only; 5.x untested |
 | Agent removal (`delete /agents`) | Tested in production (duplicate-agent cleanup); `status` is required, else HTTP 400 |
 | Agent restart and upgrade through the API | Tested against the mock only |
 | Dashboard multi-tenancy | Not tested yet |
 | Version check, secret redaction, 5.x guards | Tested against the mock only |
+| Connectivity diagnosis (`doctor`, connection hints) | Verified on 4.14.11 (all components OK; indexer port-forward down; unresolvable and unanswering hosts) and the mock |
 | Hardening and health, host protection | Written from the official docs, source and advisories (Dec 2026); not tested on a live stack, except the fail2ban decoder |
 | Wazuh 5.x content | Updated from the 5.0.0 docs and API spec; not tested on a 5.x stack |
 

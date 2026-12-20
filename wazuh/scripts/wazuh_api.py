@@ -7,7 +7,8 @@ shell history or in the conversation:
   WAZUH_API_URL         e.g. https://wazuh-manager.example:55000   (required for API calls)
   WAZUH_API_USER        API user (default: wazuh)
   WAZUH_API_PASSWORD    API password (required for API calls)
-  WAZUH_INDEXER_URL     e.g. https://wazuh-indexer.example:9200   (only for `indexer`)
+  WAZUH_INDEXER_URL     e.g. https://wazuh-indexer.example:9200   (indexer, alerts, vulns, monitor, ism,
+                        ar history, 5.x content)
   WAZUH_INDEXER_USER    default: admin
   WAZUH_INDEXER_PASSWORD
   WAZUH_VERIFY_SSL      "true" to verify TLS certificates. Not verified by default (Wazuh ships self-signed
@@ -18,6 +19,7 @@ Variables that are not set are read from an env file: $WAZUH_ENV_FILE, ./.wazuh.
 ~/.config/wazuh-skill/env (KEY=VALUE per line, keep it chmod 600).
 
 Sub-commands (run with -h for details):
+  doctor                       which components (API, indexer, dashboard) work right now, and why not
   info                         API/manager version, cluster mode, agent summary
   get|put|post|delete PATH     raw API call, e.g.  get /agents -p status=disconnected -p select=id,name
                                (secrets in configuration responses are redacted on stdout; -o FILE saves the
@@ -52,6 +54,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import ssl
 import sys
 import time
@@ -148,17 +151,75 @@ def ssl_context():
     return ctx
 
 
-def http(method, url, headers=None, body=None, timeout=60):
-    """Return (status, content_type, body_bytes). Never raises on HTTP errors."""
+class Unreachable(Exception):
+    """No HTTP answer at all. The message names the env var behind the URL and what to check."""
+
+
+URL_VARS = {"WAZUH_API_URL": ("server API", "`host` in /var/ossec/api/configuration/api.yaml", 55000),
+            "WAZUH_INDEXER_URL": ("indexer", "`network.host` in /etc/wazuh-indexer/opensearch.yml", 9200),
+            "WAZUH_DASHBOARD_URL": ("dashboard", "`server.host` in /etc/wazuh-dashboard/opensearch_dashboards.yml",
+                                    443)}
+HTTP_TIMEOUT = [60]   # doctor lowers it
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def url_var(url):
+    for var in URL_VARS:
+        base = os.environ.get(var, "").rstrip("/")
+        if base and url.startswith(base):
+            return var
+    return None
+
+
+def connection_hint(url, reason):
+    """One actionable sentence for a connection failure: what is wrong and which variable to change."""
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or "?"
+    try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:
+        port = "?"
+    var = url_var(url)
+    where = var or "the URL"
+    _, bind, remote = URL_VARS.get(var, (None, "the service's listen address", port))
+    text = str(reason)
+    if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in text:
+        return (f"The certificate didn't verify: WAZUH_CA_CERT is not the CA that signed it, or the host in {where} "
+                "is not in the certificate. Fix those; don't turn verification off.")
+    if isinstance(reason, ssl.SSLError):
+        return f"TLS handshake failed: check http vs https and the port in {where}."
+    if isinstance(reason, ConnectionRefusedError):
+        if host in LOCAL_HOSTS:
+            return (f"{where} points at this machine ({host}:{port}) and nothing listens there. If the service runs "
+                    f"on the manager host and you reach it through a port-forward, the tunnel is down: start it "
+                    f"(e.g. `ssh -N -L {port}:127.0.0.1:{remote} user@manager`), or set {where} to an address this "
+                    "machine can reach.")
+        return (f"Nothing accepts connections on {host}:{port}: check the host and port in {where}, that the "
+                f"service is running, and its binding ({bind}).")
+    if isinstance(reason, socket.gaierror):
+        return f"'{host}' doesn't resolve: check the host in {where}, DNS or /etc/hosts."
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in text:
+        return (f"No answer from {host}:{port}: a firewall, routing or VPN in between, or a wrong host in {where}. "
+                f"A service bound to loopback ({bind}) is reachable only from its own host or through a tunnel.")
+    if "No route to host" in text or "Network is unreachable" in text:
+        return f"No route to {host}: VPN, routing or a firewall, or a wrong host in {where}."
+    return f"Check {where}, the network path, and that the service is running."
+
+
+def http(method, url, headers=None, body=None, timeout=None):
+    """Return (status, content_type, body_bytes). Never raises on HTTP errors; raises Unreachable when there
+    is no HTTP answer at all (main() reports it with the hint)."""
     warn_tls(url)
     req = urllib.request.Request(url, data=body, method=method.upper(), headers=headers or {})
     try:
-        with urllib.request.urlopen(req, context=ssl_context(), timeout=timeout) as resp:
+        with urllib.request.urlopen(req, context=ssl_context(), timeout=timeout or HTTP_TIMEOUT[0]) as resp:
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers.get("Content-Type", ""), e.read()
     except urllib.error.URLError as e:
-        die(f"cannot reach {url}: {e.reason}")
+        raise Unreachable(f"cannot reach {url}: {e.reason}. {connection_hint(url, e.reason)}") from None
+    except (TimeoutError, socket.timeout, ConnectionError) as e:
+        raise Unreachable(f"cannot reach {url}: {e}. {connection_hint(url, e)}") from None
 
 
 def basic(user, password):
@@ -390,6 +451,169 @@ def cmd_info(args):
     if out["security"].get("action"):
         print(f"warning: {out['security']['action']}", file=sys.stderr)
     return 0
+
+
+# -- doctor: what can be used right now --------------------------------------
+# The API, the indexer and the dashboard are reached independently: `info` only proves the API.
+
+UNLOCKS = {
+    "api": "info, get/put/post/delete, download/upload, audit, logtest, agentconf, sca, ar, enrollment, "
+           "vulns --group and coverage",
+    "indexer": "indexer, alerts, vulns, monitor, ism, ar history and check --since, 5.x content",
+    "dashboard": "dashboard",
+}
+COMPONENT_VARS = {
+    "api": [("WAZUH_API_URL", True), ("WAZUH_API_USER", False), ("WAZUH_API_PASSWORD", True)],
+    "indexer": [("WAZUH_INDEXER_URL", True), ("WAZUH_INDEXER_USER", False), ("WAZUH_INDEXER_PASSWORD", True)],
+    "dashboard": [("WAZUH_DASHBOARD_URL", True)],
+}
+
+
+def probe(fn):
+    """Run a request; return (status, body) or (None, hint) when there is no HTTP answer."""
+    try:
+        s, _, d = fn()
+        return s, d
+    except Unreachable as e:
+        return None, str(e)
+
+
+def doctor_api(major_box):
+    url = env("WAZUH_API_URL").rstrip("/")
+    user = env("WAZUH_API_USER", "wazuh")
+    s, d = probe(lambda: http("POST", f"{url}/security/user/authenticate",
+                              headers={"Authorization": basic(user, env("WAZUH_API_PASSWORD"))}))
+    if s is None:
+        return {"status": "UNREACHABLE", "hint": d}
+    if s in (401, 403):
+        return {"status": "AUTH FAILED", "user": user,
+                "hint": f"HTTP {s}: wrong WAZUH_API_USER/WAZUH_API_PASSWORD, or the user has no API role."}
+    if s != 200:
+        return {"status": "ERROR", "hint": f"login answered HTTP {s}: is WAZUH_API_URL the API (port 55000)?"}
+    token = json.loads(d)["data"]["token"]
+    s, d = probe(lambda: http("GET", f"{url}/", headers={"Authorization": f"Bearer {token}"}))
+    out = {"status": "OK", "user": user}
+    if s == 200:
+        version = json.loads(d).get("data", {}).get("api_version")
+        out["version"] = version
+        try:
+            major_box.append(version_tuple(version))
+        except (ValueError, TypeError):
+            pass
+        sec = security_status(version)
+        if sec.get("action"):
+            out["security"] = sec["action"]
+    s, d = probe(lambda: http("GET", f"{url}/cluster/status", headers={"Authorization": f"Bearer {token}"}))
+    if s == 200:
+        out["cluster"] = json.loads(d).get("data", {}).get("enabled")
+    if user in ("wazuh", "wazuh-wui"):
+        out["note"] = (f"`{user}` is an API administrator{'' if os.environ.get('WAZUH_API_USER') else ' (the default)'};"
+                       " a user with the readonly role is safer for reading")
+    return out
+
+
+def doctor_indexer(version):
+    s, d = probe(lambda: indexer_request("GET", "/"))
+    if s is None:
+        return {"status": "UNREACHABLE", "hint": d}
+    if s in (401, 403):
+        return {"status": "AUTH FAILED", "user": env("WAZUH_INDEXER_USER", "admin"),
+                "hint": f"HTTP {s}: wrong WAZUH_INDEXER_USER/WAZUH_INDEXER_PASSWORD."}
+    if s != 200:
+        return {"status": "ERROR", "hint": f"HTTP {s}: is WAZUH_INDEXER_URL the indexer (port 9200)?"}
+    # no version here: Wazuh's indexer reports a 7.10.2 compatibility version for Filebeat
+    out = {"status": "OK", "user": env("WAZUH_INDEXER_USER", "admin")}
+    if out["user"] == "admin":
+        out["note"] = "`admin` is the indexer superuser; a user that can only read wazuh-* is safer for reading"
+    five = bool(version) and version >= (5,)
+    alerts, tfield = ("wazuh-findings-v5-*", "@timestamp") if five else ("wazuh-alerts-*", "timestamp")
+    checks = [("alerts", alerts, {"size": 0, "aggs": {"last": {"max": {"field": tfield}}}})]
+    if not version or version >= (4, 8):
+        checks.append(("vulnerabilities", VULN_INDEX, {"size": 0, "track_total_hits": True}))
+    for name, pattern, body in checks:
+        s, d = probe(lambda: indexer_request("POST", f"/{pattern}/_search", body=json.dumps(body).encode()))
+        res = json.loads(d) if s == 200 else {}
+        if s == 200 and res.get("_shards", {}).get("total"):
+            item = {"index": pattern, "present": True}
+            if name == "alerts":
+                item["latest"] = res.get("aggregations", {}).get("last", {}).get("value_as_string")
+            else:
+                item["records"] = total_hits(res)
+        elif s in (200, 404):
+            item = {"index": pattern, "present": False}
+            if name == "vulnerabilities":
+                item["hint"] = "vulns won't work: vulnerability detection is off or not indexed (references/vulnerabilities.md §5)"
+        elif s == 403:
+            item = {"index": pattern, "present": None, "hint": f"no read permission on {pattern} for this user"}
+            out["status"] = "PARTIAL"
+        else:
+            item = {"index": pattern, "present": None, "hint": f"HTTP {s}" if s else d}
+            out["status"] = "PARTIAL"
+        out[name] = item
+    s, d = probe(lambda: indexer_request("GET", "/_cluster/health"))
+    if s == 200:
+        out["cluster_health"] = json.loads(d).get("status")
+    return out
+
+
+def doctor_dashboard():
+    s, d = probe(lambda: dashboard_request("GET", "/api/status"))
+    if s is None:
+        return {"status": "UNREACHABLE", "hint": d}
+    if s in (401, 403):
+        return {"status": "AUTH FAILED", "hint": f"HTTP {s}: check WAZUH_DASHBOARD_USER/WAZUH_DASHBOARD_PASSWORD "
+                                                "(they default to the indexer credentials)."}
+    if s != 200:
+        return {"status": "ERROR", "hint": f"HTTP {s}: is WAZUH_DASHBOARD_URL the dashboard's base URL?"}
+    try:
+        version = json.loads(d).get("version", {}).get("number")
+    except ValueError:
+        version = None
+    return {"status": "OK", "version": version}
+
+
+def cmd_doctor(args):
+    HTTP_TIMEOUT[0] = 15
+    out = {"env_file": ENV_FILE or "none (only the process environment)"}
+    if ENV_FILE:
+        mode = os.stat(ENV_FILE).st_mode & 0o777
+        if mode & 0o077:
+            out["env_file_warning"] = f"mode {oct(mode)}: others can read the credentials, run chmod 600"
+    out["tls_verified"] = tls_verified()
+    if not tls_verified():
+        out["tls_hint"] = "certificates aren't verified; set WAZUH_CA_CERT to the Wazuh root-ca.pem"
+    version_box, failed = [], []
+    for comp in ("api", "indexer", "dashboard"):
+        need = [v for v, req in COMPONENT_VARS[comp] if req]
+        if comp == "dashboard" and os.environ.get("WAZUH_DASHBOARD_URL"):
+            need += ["WAZUH_DASHBOARD_PASSWORD or WAZUH_INDEXER_PASSWORD"]
+        missing = [v for v in need if not any(os.environ.get(x.strip()) for x in v.split(" or "))]
+        if comp != "api" and not os.environ.get(COMPONENT_VARS[comp][0][0]):
+            res = {"status": "NOT CONFIGURED", "missing": missing, "unlocks": UNLOCKS[comp]}
+            if args.strict:
+                failed.append(comp)
+        elif missing:
+            res = {"status": "NOT CONFIGURED", "missing": missing, "unlocks": UNLOCKS[comp]}
+            failed.append(comp)
+        elif comp == "api":
+            res = doctor_api(version_box)
+        elif comp == "indexer":
+            res = doctor_indexer(version_box[0] if version_box else None)
+        else:
+            res = doctor_dashboard()
+        if res["status"] not in ("OK", "NOT CONFIGURED"):
+            failed.append(comp)
+            res["unusable"] = UNLOCKS[comp]
+        if comp in ("api", "indexer", "dashboard") and res["status"] != "NOT CONFIGURED":
+            res["url"] = os.environ.get({"api": "WAZUH_API_URL", "indexer": "WAZUH_INDEXER_URL",
+                                         "dashboard": "WAZUH_DASHBOARD_URL"}[comp])
+        out[comp] = res
+    out["summary"] = ", ".join(f"{c}: {out[c]['status']}" for c in ("api", "indexer", "dashboard"))
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    for c in failed:
+        print(f"{c}: {out[c]['status']}. {out[c].get('hint') or ('missing ' + ', '.join(out[c].get('missing', [])))}",
+              file=sys.stderr)
+    return 2 if failed else 0
 
 
 def cmd_download(args):
@@ -1165,7 +1389,7 @@ def cmd_sca(args):
 # 5.x keeps agent fields under wazuh.agent.*: AGENT_PREFIX is probed from a sample document.
 
 VULN_INDEX = "wazuh-states-vulnerabilities*"   # 4.x: -<cluster name or manager hostname>; 5.x: no suffix
-SEVERITIES = ["Critical", "High", "Medium", "Low", "-"]
+SEVERITIES = ["Critical", "High", "Medium", "Low", "None", "-"]   # None and - : not scored yet (score -1)
 VULN_FIELDS = ("agent.id,agent.name,vulnerability.id,vulnerability.severity,vulnerability.score.base,"
                "package.name,package.version,vulnerability.detected_at,vulnerability.under_evaluation")
 
@@ -1175,10 +1399,10 @@ def vuln_severity(text):
     for s in text.split(","):
         s = s.strip()
         hit = [x for x in SEVERITIES if x.lower() == s.lower()]
-        if s.lower() in ("none", "untriaged", "unknown"):
+        if s.lower() in ("untriaged", "unknown", "unscored"):
             hit = ["-"]
         if not hit:
-            die(f"unknown severity '{s}' (use {', '.join(SEVERITIES)}; '-' means no CVSS score yet)")
+            die(f"unknown severity '{s}' (use {', '.join(SEVERITIES)}; 'None' and '-' mean no CVSS score yet)")
         out += hit
     return out
 
@@ -1266,7 +1490,7 @@ def vuln_coverage(args, seen_ids):
         if args.group:
             ids = {a["id"] for a in target_agents(api, args)}
             agents = [a for a in agents if a["id"] in ids]
-    except SystemExit:
+    except (SystemExit, Unreachable):
         return None
     if args.agent:
         want = {v.strip() for v in args.agent.split(",")}
@@ -1323,7 +1547,7 @@ def cmd_vulns(args):
                              "package": (src.get("package") or {}).get("name")})
         out = {"index": args.index,
                "note": "current state: one record per agent+package+CVE; fixed ones are removed. "
-                       "Severity '-' = not scored yet (under_evaluation, score -1)",
+                       "Severity '-' or 'None' = not scored yet (under_evaluation, score -1)",
                "records": total_hits(res), "distinct_cves": a["cves"]["value"],
                "agents_affected": a["agents_n"]["value"], "by_severity": sev_counts(a["sev"]),
                "under_evaluation": a["evaluating"]["doc_count"],
@@ -2781,6 +3005,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sp = sub.add_parser("doctor", help="which components (API, indexer, dashboard) work right now, with a hint "
+                        "for each failure; exit 2 if a configured one fails")
+    sp.add_argument("--strict", action="store_true",
+                    help="also exit 2 when the indexer or dashboard is not configured")
+    sp.set_defaults(fn=cmd_doctor)
     sub.add_parser("info", help="version / cluster / agent summary").set_defaults(fn=cmd_info)
 
     for m in ("get", "put", "post", "delete"):
@@ -2920,7 +3149,7 @@ def main():
     sp.add_argument("field", nargs="?", help="top only: agent.name, package.name, vulnerability.id, host.os.full...")
     sp.add_argument("--agent", help="comma-separated agent ids or names (000 is the manager)")
     sp.add_argument("--group", help="agents of this group (resolved through the server API)")
-    sp.add_argument("--severity", help="comma-separated: critical,high,medium,low or '-' (no score yet)")
+    sp.add_argument("--severity", help="comma-separated: critical,high,medium,low; none or '-' (not scored yet)")
     sp.add_argument("--cve", help="comma-separated CVE ids")
     sp.add_argument("--package", help="comma-separated package names (exact)")
     sp.add_argument("--min-score", type=float, help="CVSS base score >= N")
@@ -3019,7 +3248,10 @@ def main():
         p.error("vulns top needs a FIELD, e.g. agent.name, package.name or vulnerability.id")
     if args.cmd == "dashboard" and args.action == "import" and not args.file:
         p.error("dashboard import needs an NDJSON file")
-    sys.exit(args.fn(args))
+    try:
+        sys.exit(args.fn(args))
+    except Unreachable as e:
+        die(str(e))
 
 
 if __name__ == "__main__":
