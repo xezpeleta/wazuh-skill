@@ -64,7 +64,8 @@ Example: `q=status=disconnected;lastKeepAlive>7d`, `q=os.platform=ubuntu,os.plat
 
 Writing agent.conf replaces the whole file, so always download it first, edit, then upload.
 Download: `wazuh_api.py agentconf get G -o agent.conf` (stdout is redacted).
-Wrapper: `wazuh_api.py put /groups/G/configuration --data-file agent.conf --content-type application/xml`.
+Upload: `wazuh_api.py agentconf put G agent.conf`, which lints, backs up and shows the diff. Don't use a raw
+`put /groups/G/configuration`: it skips all three.
 
 ## Manager / cluster
 

@@ -61,7 +61,7 @@ WAZUH_DASHBOARD_PASSWORD=...
 WAZUH_CA_CERT=/path/to/root-ca.pem
 ```
 
-`skill-readonly` is an example: create a user with the built-in `readonly` API role, and an indexer user that can read `wazuh-*`. Avoid `wazuh`, `wazuh-wui` and the indexer's `admin`, which are administrators. For changes, keep a second env file with more permissions and select it with `WAZUH_ENV_FILE`.
+`skill-readonly` is an example: create a user with the built-in `readonly` API role, and an indexer user that can read `wazuh-*`. Avoid `wazuh`, `wazuh-wui` and the indexer's `admin`, which are administrators. For changes, keep a second env file with more permissions and select it with `WAZUH_ENV_FILE`. If that file doesn't exist, the scripts stop instead of using another one.
 
 Without `WAZUH_CA_CERT` (or `WAZUH_VERIFY_SSL=true`), certificates aren't verified and the script warns. `WAZUH_VERIFY_SSL=false` accepts that, for lab setups.
 

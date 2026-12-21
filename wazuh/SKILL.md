@@ -33,7 +33,9 @@ The script reads `WAZUH_API_URL`, `WAZUH_API_USER`, `WAZUH_API_PASSWORD` (plus
 `WAZUH_INDEXER_URL/USER/PASSWORD` for alerts and 5.x content, `WAZUH_DASHBOARD_URL` for
 dashboards, and `WAZUH_CA_CERT` or `WAZUH_VERIFY_SSL` for TLS). Missing
 variables are read from `$WAZUH_ENV_FILE`, `./.wazuh.env` or `~/.config/wazuh-skill/env`. Each shell
-command may run in a fresh shell, so an env file is the dependable option. If nothing is configured,
+command may run in a fresh shell, so an env file is the dependable option. When the user names an env file,
+set `WAZUH_ENV_FILE` to its absolute path in **every** command: without it, the default file is used, which may
+be another deployment. If nothing is configured,
 ask the user to create `~/.config/wazuh-skill/env` (mode 600) with those keys. **Don't ask them to
 paste the password into the chat, and never print it, write it into the conversation or put it on a
 command line.**
@@ -50,11 +52,11 @@ command, or when one fails to connect, run `doctor`: one line per component (OK,
 NOT CONFIGURED) with the fix and what each missing variable unlocks. Diagnose and tell the user; don't
 start tunnels or change their env file yourself.
 
-`major_version` decides which reference to use:
+Check that `api_url` is the deployment the user means. `major_version` decides which reference to use:
 - **4.x**: XML ruleset under `/var/ossec`, API on :55000, logtest on the manager. Read
   `references/rules-decoders-4x.md` for content work and `references/api-4x.md` for endpoints.
 - **5.x**: the Engine has YAML decoders, rules are Sigma YAML evaluated in the Indexer, and content is
-  managed with the Indexer Content Manager API. Read `references/wazuh-5x.md`. Workflows A and C to I
+  managed with the Indexer Content Manager API. Read `references/wazuh-5x.md`. Workflows A and C to K
   describe 4.x, and many of their endpoints are gone in 5.x. 5.0.0 came out on 15 Dec 2026 and the
   reference is untested on a live 5.x, so check what the server answers and say when it differs.
 
@@ -116,7 +118,7 @@ Syntax, engine behaviour and recipes: `references/rules-decoders-4x.md`.
    check `predecoder`, then use the marker probe (§7).
 3. **Write the XML** in a dedicated file (`acme_rules.xml`, `acme_decoders.xml`), with free IDs in
    100000–120000 (`get /rules -p rule_ids=100100-100199`): a level-0 grouping rule on `decoded_as`, child
-   rules per condition, correlation, `$(field)` descriptions, MITRE IDs and compliance groups.
+   rules per condition, correlation (it can miss fast bursts, §4), `$(field)` descriptions, MITRE IDs and compliance groups.
 4. **Check offline**: `python3 scripts/check_ruleset.py acme_decoders.xml acme_rules.xml`, both files
    **together**. Fix every ERROR, read every WARN, and confirm the "external references" with the API.
    Read files written through the shell back first: heredocs and `sed` can eat `\`.
@@ -181,7 +183,7 @@ python3 $S indexer POST '/wazuh-alerts-*/_search' --data '{"size":10,"sort":[{"t
 Output conventions:
 - Keep only the fields the user needs (`select=`), and summarize large lists by status, version or OS. Offer
   a CSV for the full list.
-- Exit code 2 means a partial failure: report which items failed and why (`failed_items[].error.message`).
+- Exit code 1 is a request error, or problems found by a check command. 2 means a partial failure: report which items failed and why (`failed_items[].error.message`).
 - **Agent deletion** needs `agents_list` **and `status`**. `older_than` defaults to **7d**, measured from the
   last keep-alive, or from the **registration date for never_connected agents**. "Disconnected for more
   than 30 days" is `status=disconnected&older_than=30d`; `status=all` would also delete long-registered

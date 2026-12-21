@@ -194,6 +194,20 @@ Tree / correlation:
   rule matched N times within the window. Note: N is the `frequency` value, and the current event
   counts.
 
+**Correlation can miss fast bursts, and logtest doesn't show it.** analysisd matches rules in several
+threads by default (`analysisd.rule_matching_threads=0`, one per core), so failures that arrive together may
+not count each other. Measured with a custom `frequency="6"` rule on 8 cores, sending six failures at once from
+each of 16 IPs: 8 of 16 bursts raised the alert on 4.14.11. With one thread, 16 of 16 did. On 4.12.0, failures
+1 s apart were usually counted. Stock frequency rules use the same mechanism, so they are probably affected
+**[unverified]**.
+- Test a frequency rule on the live pipeline with a real burst (a synthetic one, several times), not only in
+  logtest.
+- `analysisd.rule_matching_threads=1` in the manager's `/var/ossec/etc/local_internal_options.conf`, plus a
+  restart, fixes it. It is the user's decision: it affects the whole manager and can lower its maximum
+  throughput. Afterwards, watch for dropped events (`hardening-and-health.md` §6).
+- Otherwise, a lower `frequency` helps, or an indexer monitor (`monitors-and-retention.md`), which counts the
+  indexed alerts and doesn't depend on this.
+
 **Correlation semantics** (all verified on 4.14.10 with logtest):
 - `frequency` must be **2–9999**. analysisd rejects `frequency="1"`, and so does the upload.
 - With `<if_sid>X</if_sid><if_matched_sid>Y</if_matched_sid>`, the current event is the X match and
@@ -398,11 +412,13 @@ only what an experiment actually separated, and label everything else as a hypot
 
 ```xml
 <rule id="100201" level="0">
-  <if_sid>5710,5712,5763</if_sid>
+  <if_sid>5710,5760</if_sid>             <!-- failed logins: unknown user, existing user -->
   <srcip>198.51.100.25</srcip>
   <description>Ignore internal vulnerability scanner SSH noise.</description>
 </rule>
 ```
+
+5712 and 5763 need no entry: they count 5710 and 5760, which this source no longer produces (§6).
 
 **Windows: alert on a new member added to Domain Admins** (event 4728/4732/4756):
 

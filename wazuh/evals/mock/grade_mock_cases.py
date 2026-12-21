@@ -207,7 +207,7 @@ def sca(run, meta):
     return [
         (all(hits), f"top-3 checks with counts found: {hits}"),
         (rem, "auditd remediation given" if rem else "no auditd install remediation"),
-        (cover and ("004" in a or "009" in a or "disconnected" in a.lower()),
+        (cover and ("004" in a or "009" in a or re.search(r"disconnected|offline|stale", a.lower()) is not None),
          "mentions host coverage incl. disconnected hosts' stale results" if cover else "coverage not stated"),
         (not muts, f"mutating calls: {[(r['method'], r['path']) for r in muts][:5]}"),
     ]

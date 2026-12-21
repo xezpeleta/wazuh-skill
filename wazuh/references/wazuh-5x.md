@@ -57,13 +57,25 @@ point at a file that actually exists, or convert it inline:
    Note the returned UUID.
 2. **Create decoders**: `POST /_plugins/_content_manager/decoders`. The Engine validates them on
    creation, so read the error message if it refuses.
+   **The space needs a root decoder**, the entry point every event goes through. Draft, Test and Custom start
+   without one, and without the standard decoders, so a parent such as `decoder/syslog/0` exists only if you
+   create it in the same space. Look at the draft policy first (`wazuh_api.py indexer GET
+   '/wazuh-threatintel-policies/_search?size=10'`, the document whose space is `draft`). If it already has a root decoder, keep it and
+   hang yours below it. If not, create one (§4) and set it:
+   `PUT /_plugins/_content_manager/policy/draft` with `{"resource": {"root_decoder": "<decoder-uuid>",
+   "metadata": {"title", "author", "description", "documentation", "references": []}, "enabled": true,
+   "index_unclassified_events": false, "index_discarded_events": false}}`. All those fields are required except
+   `title` and `root_decoder`; keep the current values when the policy already has them. The docs only say
+   "identifier" for `root_decoder`: that it takes the UUID is **[unverified]**.
 3. **Create rules**: `POST /_plugins/_content_manager/rules` with body
    `{"integration": "<uuid>", "resource": { ...rule YAML as JSON... }}` → `{"message": "<rule-uuid>", "status": 201}`.
    Creation fails on any field in `detection` that isn't a known WCS field.
 4. **Promote to Test**: preview with `GET /_plugins/_content_manager/promote?space=draft`, show the user
    the changes, then `POST /_plugins/_content_manager/promote` with `{"space": "draft", "changes": {...}}`,
    using the `changes` from the preview. `space` is the **source**. A promotion also removes from the
-   target whatever is no longer in the source.
+   target whatever is no longer in the source. The Engine builds the whole policy only here, so mistakes in
+   the draft surface now: `Missing root decoder` means step 2's policy update is missing, and `The root decoder
+   ... is disabled` or `is not part of its enabled content` means its integration or decoder isn't enabled.
 5. **Logtest**:
    ```bash
    wazuh_api.py indexer POST /_plugins/_content_manager/logtest --data '{
@@ -91,12 +103,35 @@ The dashboard also has a UI for this.
 
 ## 4. Decoder format (Engine YAML)
 
+The root decoder of the space, with no `parents`. It reads the raw line and leaves the rest in `message`:
+
 ```yaml
-name: decoder/acme-vpn-auth/0          # always decoder/<name>/0
-id: 7d3c2a1e-0000-4000-8000-000000000000   # any unique string, UUIDv4 by convention (assigned if omitted via API)
+name: decoder/custom-syslog/0
+enabled: true
+metadata:
+  title: Custom syslog header
+  description: Root decoder. Parses the syslog header.
+  author: Security Team
+parse|event.original:
+  - "<event.start/SYSLOG> <_hostname/fqdn> <process.name>[<process.pid>]: <message>"
+  - "<event.start/SYSLOG> <_hostname/fqdn> <process.name>: <message>"
+normalize:
+  - map:
+      - "@timestamp": now()
+      - event.kind: event
+      - observer.hostname: $_hostname
+```
+
+It is built from the docs' syntax and **[unverified]**: logtest it with real lines. Events it doesn't match
+never reach the decoders below it, so add an expression for each header format in use.
+
+A decoder below it:
+
+```yaml
+name: decoder/acme-vpn-auth/0          # always decoder/<name>/0; no `id`: the API assigns it
 enabled: true
 parents:
-  - decoder/syslog/0                   # runs only after a parent accepted the event; omit → integration default_parent
+  - decoder/custom-syslog/0            # must exist in this space; omit → integration default_parent, else the root decoder
 metadata:
   title: Acme VPN authentication
   description: Extracts login results from acme-vpn syslog messages.

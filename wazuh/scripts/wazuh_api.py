@@ -16,7 +16,8 @@ shell history or in the conversation:
   WAZUH_CA_CERT         optional CA bundle path (implies verification), e.g. a copy of Wazuh's root-ca.pem
 
 Variables that are not set are read from an env file: $WAZUH_ENV_FILE, ./.wazuh.env or
-~/.config/wazuh-skill/env (KEY=VALUE per line, keep it chmod 600).
+~/.config/wazuh-skill/env (KEY=VALUE per line, keep it chmod 600). If $WAZUH_ENV_FILE is set, only that
+file is used, and a missing one is an error.
 
 Sub-commands (run with -h for details):
   doctor                       which components (API, indexer, dashboard) work right now, and why not
@@ -45,7 +46,8 @@ Dashboard variables: WAZUH_DASHBOARD_URL (e.g. https://wazuh-dashboard.example),
 WAZUH_DASHBOARD_PASSWORD (default to the indexer credentials), WAZUH_DASHBOARD_TENANT (optional,
 e.g. global or private, when multi-tenancy is enabled).
 
-Exit codes: 0 ok, 1 request/HTTP error, 2 API answered but some items failed.
+Exit codes: 0 ok; 1 request/HTTP error, or a check found problems (audit, check, validate, enrollment
+check/duplicates); 2 API answered but some items failed (doctor: a component failed).
 """
 import argparse
 import base64
@@ -82,11 +84,15 @@ def load_env_file():
     Looks at $WAZUH_ENV_FILE, then ./.wazuh.env, then ~/.config/wazuh-skill/env. Real environment
     variables always win. This lets the user store credentials once instead of exporting them in
     every shell (agents usually run each command in a fresh shell).
+
+    An explicit $WAZUH_ENV_FILE never falls back to the others: a mistyped path would otherwise run
+    the command against a different deployment. main() stops when that file is missing.
     """
-    candidates = [os.environ.get("WAZUH_ENV_FILE"), ".wazuh.env",
-                  str(pathlib.Path.home() / ".config" / "wazuh-skill" / "env")]
+    explicit = os.environ.get("WAZUH_ENV_FILE")
+    candidates = [explicit] if explicit else [
+        ".wazuh.env", str(pathlib.Path.home() / ".config" / "wazuh-skill" / "env")]
     for c in candidates:
-        if c and os.path.isfile(c):
+        if os.path.isfile(c):
             for line in pathlib.Path(c).read_text().splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -423,7 +429,7 @@ def security_status(version):
 
 def cmd_info(args):
     api = WazuhAPI()
-    out = {}
+    out = {"api_url": api.base, "env_file": ENV_FILE or "none (only the process environment)"}
     s, _, d = api.request("GET", "/")
     if s == 200:
         root = json.loads(d).get("data", {})
@@ -3242,6 +3248,10 @@ def main():
     sp.set_defaults(fn=cmd_enrollment)
 
     args = p.parse_args()
+    wanted = os.environ.get("WAZUH_ENV_FILE")
+    if wanted and not ENV_FILE:
+        die(f"WAZUH_ENV_FILE points to a file that doesn't exist: {os.path.abspath(wanted)}. Fix the path (a "
+            "relative one depends on the current directory) or unset it; no other env file was tried.")
     if args.cmd == "alerts" and args.action == "top" and not args.field:
         p.error("alerts top needs a FIELD, e.g. rule.id")
     if args.cmd == "vulns" and args.action == "top" and not args.field:
